@@ -1,3 +1,9 @@
+import {
+  fileIdentity,
+  fileSubjectTarget,
+  fileSubjectArchitecture,
+} from "../../fixtures/evidenceSubject.js";
+import { unknownTarget } from "../../../src/domain/targetIdentity.js";
 import { expect, it, onTestFinished } from "vitest";
 
 import {
@@ -18,17 +24,15 @@ import { createTestBinarySession } from "../../fixtures/binarySession.js";
 
 const emptyExportEvidence = () => {
   const original = MANAGED_NATIVE_VERIFICATION_EXAMPLE.native_observations[0];
-  if (original === undefined || original.subject === null)
+  if (original === undefined)
     throw new Error("Managed verification example is missing native Evidence");
   const result = inspectMachoSchema.parse(original.normalized_result);
   return createEvidence(
     {
       path: "/fixtures/empty-exports.dylib",
       sha256: "8".repeat(64),
-      format: original.subject.format,
-      ...(original.subject.architecture === null
-        ? {}
-        : { architecture: original.subject.architecture }),
+      format: fileIdentity(original.subject).format,
+      ...fileSubjectArchitecture(original.subject),
     },
     original.provider,
     {
@@ -60,7 +64,7 @@ const secondDeclaration = () => {
   const pinvoke = pinvokes[0];
   if (pinvoke === undefined)
     throw new Error("Managed verification example has invalid P/Invoke data");
-  return createEvidence(undefined, original.provider, {
+  return createEvidence(unknownTarget("not-observed"), original.provider, {
     operation: "inspect_managed_native_boundaries",
     parameters: original.parameters,
     result: {
@@ -135,37 +139,65 @@ const memberEvidence = (
   );
 };
 
-it("records a residual question for partial verification with zero item counts", async () => {
-  const harness = await createApplicationMcpHarness({
+const managedHarness = async () => {
+  const { client, close, session } = await createApplicationMcpHarness({
     session: createTestBinarySession(() => {
-      throw new Error("No provider needed");
+      throw new Error("Managed workflows must not launch a provider");
     }),
   });
-  onTestFinished(harness.close);
+  onTestFinished(close);
+  const call = async (name: string, input: Record<string, unknown>) => {
+    const response = await client.callTool({ name, arguments: input });
+    expect(response.isError, JSON.stringify(response.content)).not.toBe(true);
+    return response.structuredContent;
+  };
+  return { call, session };
+};
+
+const expectUnknownPerEvidence = async (
+  call: Awaited<ReturnType<typeof managedHarness>>["call"],
+  domain: string,
+  evidence: readonly { readonly evidence_id: string }[],
+) =>
+  expect(await call("list_unknowns", { domain })).toMatchObject({
+    result: {
+      total: evidence.length,
+      items: expect.arrayContaining(
+        evidence.map(({ evidence_id }) =>
+          expect.objectContaining({ supporting_evidence_ids: [evidence_id] }),
+        ),
+      ),
+    },
+  });
+
+it("records a residual question for partial verification with zero item counts", async () => {
+  const { call, session } = await managedHarness();
   const original = MANAGED_NATIVE_VERIFICATION_EXAMPLE.managed_boundaries;
   const report = managedNativeBoundaryInspectionSchema.parse(
     original.normalized_result,
   );
-  const managed = createEvidence(undefined, original.provider, {
-    operation: "inspect_managed_native_boundaries",
-    parameters: {},
-    result: {
-      ...report,
-      pinvoke_imports: [],
-      native_implementations: [],
-      coverage: { state: "partial", issues: [] },
+  const managed = createEvidence(
+    unknownTarget("not-observed"),
+    original.provider,
+    {
+      operation: "inspect_managed_native_boundaries",
+      parameters: {},
+      result: {
+        ...report,
+        pinvoke_imports: [],
+        native_implementations: [],
+        coverage: { state: "partial", issues: [] },
+      },
     },
-  });
-  const response = await harness.client.callTool({
-    name: "verify_managed_native_boundaries",
-    arguments: {
+  );
+  const evidence = parseEvidence(
+    await call("verify_managed_native_boundaries", {
       managed_boundaries: managed,
       native_observations: [emptyExportEvidence()],
-    },
-  });
-  expect(response.isError, JSON.stringify(response.content)).not.toBe(true);
+    }),
+  );
   const result = managedNativeVerificationResultSchema.parse(
-    parseEvidence(response.structuredContent).normalized_result,
+    evidence.normalized_result,
   );
   expect(result.summary).toMatchObject({
     unresolved: 0,
@@ -173,30 +205,71 @@ it("records a residual question for partial verification with zero item counts",
     native_body_unresolved: 0,
   });
   expect(result.coverage.status).toBe("partial");
-  expect(harness.session.listUnknowns()).toHaveLength(1);
+  expect(session.listUnknowns()).toHaveLength(1);
+});
+
+it("retains partial native export coverage after an observed match", async () => {
+  const { call, session } = await managedHarness();
+  const original = MANAGED_NATIVE_VERIFICATION_EXAMPLE.native_observations[0];
+  if (original === undefined)
+    throw new Error("Managed verification example is missing native Evidence");
+  const report = inspectMachoSchema.parse(original.normalized_result);
+  const native = createEvidence(
+    {
+      ...fileSubjectTarget(original.subject),
+      path: original.subject.local_path!,
+    },
+    original.provider,
+    {
+      operation: "inspect_macho",
+      parameters: original.parameters,
+      result: {
+        ...report,
+        exports: {
+          ...report.exports,
+          exhaustive: false,
+          limitations: ["Export inventory may be incomplete."],
+        },
+      },
+      rawResult: null,
+    },
+  );
+  const evidence = parseEvidence(
+    await call("verify_managed_native_boundaries", {
+      managed_boundaries:
+        MANAGED_NATIVE_VERIFICATION_EXAMPLE.managed_boundaries,
+      native_observations: [native],
+    }),
+  );
+
+  const result = managedNativeVerificationResultSchema.parse(
+    evidence.normalized_result,
+  );
+  expect(result.summary).toMatchObject({
+    verified: 1,
+    unresolved: 0,
+    contradicted: 0,
+  });
+  expect(result.coverage.status).toBe("partial");
+  expect(result.limitations).toContainEqual(
+    expect.stringContaining("Export inventory may be incomplete."),
+  );
+  expect(session.listUnknowns()).toHaveLength(1);
 });
 
 it("records distinct unresolved managed boundary checks and makes exact replay idempotent", async () => {
-  const harness = await createApplicationMcpHarness({
-    session: createTestBinarySession(() => {
-      throw new Error("Managed/native verification must not launch a provider");
-    }),
-  });
-  onTestFinished(harness.close);
-  const { client, session } = harness;
+  const { call, session } = await managedHarness();
   const managed = MANAGED_NATIVE_VERIFICATION_EXAMPLE.managed_boundaries;
   const native = emptyExportEvidence();
 
   const verify = async (boundaries: typeof managed) => {
-    const response = await client.callTool({
-      name: "verify_managed_native_boundaries",
-      arguments: {
+    const evidence = parseEvidence(
+      await call("verify_managed_native_boundaries", {
         managed_boundaries: boundaries,
         native_observations: [native],
-      },
-    });
-    expect(response.isError, JSON.stringify(response.content)).not.toBe(true);
-    const evidence = parseEvidence(response.structuredContent);
+      }),
+    );
+
     const result = managedNativeVerificationResultSchema.parse(
       evidence.normalized_result,
     );
@@ -219,43 +292,21 @@ it("records distinct unresolved managed boundary checks and makes exact replay i
 
   const second = await verify(secondDeclaration());
   expect(second.evidence_id).not.toBe(first.evidence_id);
-  const unknowns = await client.callTool({
-    name: "list_unknowns",
-    arguments: { domain: "managed-native-verification" },
-  });
-  expect(unknowns.isError, JSON.stringify(unknowns.content)).not.toBe(true);
-  expect(unknowns.structuredContent).toMatchObject({
-    result: {
-      total: 2,
-      items: expect.arrayContaining([
-        expect.objectContaining({
-          supporting_evidence_ids: [first.evidence_id],
-        }),
-        expect.objectContaining({
-          supporting_evidence_ids: [second.evidence_id],
-        }),
-      ]),
-    },
-  });
+  await expectUnknownPerEvidence(call, "managed-native-verification", [
+    first,
+    second,
+  ]);
 });
 
 it("retains distinct unresolved managed member comparisons and exact replay", async () => {
-  const harness = await createApplicationMcpHarness({
-    session: createTestBinarySession(() => {
-      throw new Error("Managed member comparison must not launch a provider");
-    }),
-  });
-  onTestFinished(harness.close);
-  const { client, session } = harness;
+  const { call, session } = await managedHarness();
   const right = memberEvidence("members-partial", "a".repeat(64), null, true);
 
   const compare = async (left: ReturnType<typeof memberEvidence>) => {
-    const response = await client.callTool({
-      name: "compare_managed_members",
-      arguments: { left, right },
-    });
-    expect(response.isError, JSON.stringify(response.content)).not.toBe(true);
-    const evidence = parseEvidence(response.structuredContent);
+    const evidence = parseEvidence(
+      await call("compare_managed_members", { left, right }),
+    );
+
     const result = managedMemberComparisonResultSchema.parse(
       evidence.normalized_result,
     );
@@ -277,22 +328,8 @@ it("retains distinct unresolved managed member comparisons and exact replay", as
     memberEvidence("members-second", "c".repeat(64), "Open", false),
   );
   expect(second.evidence_id).not.toBe(first.evidence_id);
-  const unknowns = await client.callTool({
-    name: "list_unknowns",
-    arguments: { domain: "managed-member-comparison" },
-  });
-  expect(unknowns.isError, JSON.stringify(unknowns.content)).not.toBe(true);
-  expect(unknowns.structuredContent).toMatchObject({
-    result: {
-      total: 2,
-      items: expect.arrayContaining([
-        expect.objectContaining({
-          supporting_evidence_ids: [first.evidence_id],
-        }),
-        expect.objectContaining({
-          supporting_evidence_ids: [second.evidence_id],
-        }),
-      ]),
-    },
-  });
+  await expectUnknownPerEvidence(call, "managed-member-comparison", [
+    first,
+    second,
+  ]);
 });

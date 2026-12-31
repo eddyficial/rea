@@ -1,14 +1,15 @@
-import { Cli } from "incur";
+import { expectCancellationDuringRetry } from "../../fixtures/descriptorCloseFailure.js";
+import { phaseGate, type PhaseGate } from "../../support/lifecycleHarness.js";
+import { createCommandCli } from "../../support/cli/commandCli.js";
 import { access, readFile, writeFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import type { FileHandle } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { expect, it, onTestFinished, vi } from "vitest";
 
 import { SqliteDatabaseService } from "../../../src/application/sqlite/SqliteDatabaseService.js";
-import { ArtifactFileCleanupFailure } from "../../../src/artifacts/ArtifactFileOperation.js";
-import { ArtifactResourceScope } from "../../../src/artifacts/ArtifactResourceScope.js";
+import { ArtifactFileCleanupFailure } from "../../../src/resources/ArtifactFileOperation.js";
+import { ArtifactResourceScope } from "../../../src/resources/ArtifactResourceScope.js";
 import { registerSqliteCommands } from "../../../src/cli/sqliteCommands.js";
 import { createSqliteDatabaseService } from "../../../src/composition/sqlite.js";
 import { projectAnalysisError } from "../../../src/domain/analysisErrorProjection.js";
@@ -23,6 +24,7 @@ import {
   createSqliteDatabaseFixture,
   SQLITE_NATIVE_LIMITS_AVAILABLE,
 } from "../../fixtures/sqlite/database.js";
+import { launchSqliteWorker } from "../../fixtures/sqlite/worker.js";
 import {
   createTestWorkspace,
   removeTestWorkspace,
@@ -36,6 +38,7 @@ const descriptorCleanup = vi.hoisted(() => ({
   invalidate: false,
   attempts: 0,
   handles: [] as FileHandle[],
+  retryGate: undefined as PhaseGate | undefined,
   readFailure: undefined as Error | undefined,
   onOpen: undefined as (() => void) | undefined,
   onClose: undefined as (() => void) | undefined,
@@ -56,7 +59,6 @@ vi.mock("node:fs/promises", async (importOriginal) => {
         descriptorCleanup.handles.push(handle);
         const close = handle.close.bind(handle);
         handle.close = async () => {
-          // FileHandle.close also asks attached streams to close the invalidated handle.
           if (handle.fd < 0) {
             await close();
             return;
@@ -67,6 +69,7 @@ vi.mock("node:fs/promises", async (importOriginal) => {
             descriptorCleanup.onClose?.();
             throw new Error("injected SQLite descriptor close failure");
           }
+          await descriptorCleanup.retryGate?.hold();
           await close();
           descriptorCleanup.onClose?.();
         };
@@ -111,19 +114,7 @@ const fixture = async (
             spawn.arguments[2] ?? "",
           ],
         });
-      return spawnOwnedProviderProcess({
-        ...spawn,
-        arguments: spawn.arguments.map((argument, index) =>
-          index === 1
-            ? fileURLToPath(
-                new URL(
-                  "../../../dist/sqlite/SqliteDatabaseWorker.js",
-                  import.meta.url,
-                ),
-              )
-            : argument,
-        ),
-      });
+      return launchSqliteWorker(spawn);
     },
     async () => {
       const root = await PrivateRuntimeRoot.create({ parent: workspace.root });
@@ -144,6 +135,7 @@ const fixture = async (
   descriptorCleanup.reply = undefined;
   onTestFinished(async () => {
     descriptorCleanup.denied = false;
+    descriptorCleanup.retryGate = undefined;
     try {
       await provider.close();
     } catch (cause) {
@@ -170,7 +162,7 @@ const serveInspection = async (
   vi.mocked(createSqliteDatabaseService).mockReturnValue(
     new SqliteDatabaseService(provider),
   );
-  const cli = Cli.create("rea-sqlite-cleanup-test", { sync: false });
+  const cli = createCommandCli();
   registerSqliteCommands(cli, silentLogger, {});
   let stdout = "";
   await cli.serve(["inspect-sqlite-database", path, "--json"], {
@@ -386,8 +378,6 @@ it("retains reply-read cancellation and retries the failed reply descriptor clos
       },
     },
   };
-  // Windows cannot remove a private root while the reply descriptor is open;
-  // the retained cancellation is then reported as the root cleanup's cause.
   expect(projectAnalysisError(result.error)).toMatchObject(
     process.platform === "win32"
       ? {
@@ -464,8 +454,7 @@ nativeInspectionTest.each([
       parameters: input,
       subject: {
         local_path: input.path,
-        format: "file",
-        digest: { sha256: databaseDigest },
+        identity: { format: "file", sha256: databaseDigest },
       },
       normalized_result: {
         artifact: {
@@ -625,6 +614,19 @@ it("retries source cleanup before admitting another snapshot", async () => {
   const first = descriptorCleanup.handles[0];
   if (first === undefined) throw new Error("Expected source descriptor");
   descriptorCleanup.denied = false;
+  const retry = phaseGate();
+  descriptorCleanup.retryGate = retry;
+  await expectCancellationDuringRetry(
+    retry,
+    (signal) =>
+      selected.provider.inspect({ path: selected.database.path }, { signal }),
+    () => {
+      expect(selected.roots).toHaveLength(1);
+      expect(descriptorCleanup.handles).toEqual([first]);
+      expect(first.fd).toBeGreaterThanOrEqual(0);
+    },
+  );
+  descriptorCleanup.retryGate = undefined;
   const resumed = await selected.provider.inspect({
     path: selected.database.path,
   });

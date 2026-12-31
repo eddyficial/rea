@@ -1,46 +1,54 @@
+import type { HostPlatform } from "../platform/HostPlatform.js";
+import { toolSetupRemediation } from "../domain/toolSetupRemediation.js";
+import { appendCallerPath } from "../filesystem/callerPath.js";
 import {
-  absoluteCallerPath,
-  appendCallerPath,
-} from "../filesystem/callerPath.js";
-import { DEFAULT_JADX_OPERATION_TIMEOUT_MS } from "../domain/analysisResourceLimits.js";
+  DEFAULT_JADX_OPERATION_TIMEOUT_MS,
+  MAX_NODE_TIMER_DELAY_MS,
+} from "../domain/analysisResourceLimits.js";
+import { JADX_OPERATION_TIMEOUT_REMEDIATION } from "./JadxOperationTimeout.js";
 import {
-  jadxOperationTimeoutGuidance,
-  JADX_OPERATION_TIMEOUT_REMEDIATION,
-} from "./JadxOperationTimeout.js";
-import { inspectJadxJava, type JadxJavaProbeOptions } from "./JadxJavaProbe.js";
+  inspectJadxJava,
+  jadxProbeCancellation,
+  type JadxJavaProbeOptions,
+} from "./JadxJavaProbe.js";
 import {
   JadxInterruption,
   throwIfJadxInterrupted,
 } from "./JadxInterruption.js";
 import { constants } from "node:fs";
 import { access, realpath, stat } from "node:fs/promises";
-import { delimiter, isAbsolute, resolve } from "node:path";
+import { isAbsolute, posix, win32 } from "node:path";
+import {
+  posixPathCandidates,
+  windowsPathCandidates,
+  type PathSearchCandidate,
+} from "../process/executableSearch.js";
 import { inspectWindowsNativeReadiness } from "../process/WindowsAuthority.js";
+import { isLinuxCompatiblePlatform } from "../process/LinuxCompatibleHost.js";
 import { systemWindowsNativeAuthority } from "../windows/WindowsNativeLoader.js";
 import { providerStartupTimeoutSchema } from "../config/providerStartupTimeout.js";
 import {
-  AnalysisCancelledError,
-  AnalysisTimeoutError,
   AnalysisCapabilityUnavailableError,
+  carriedReason,
 } from "../domain/analysisErrorCore.js";
 import type { AndroidOperation } from "../domain/android/androidAnalysis.js";
 import type { JsonValue } from "../domain/jsonValue.js";
 import { err, ok, type Result } from "../domain/result.js";
-import type { ProviderAvailability } from "../application/AnalysisProvider.js";
-import { ownedProcessPrerequisiteAvailability } from "../application/ownedProcessAvailability.js";
+import type { ProviderAvailability } from "../ports/AnalysisProvider.js";
+import { ownedProcessPrerequisiteAvailability } from "../providers/ownedProcessAvailability.js";
 import { AnalysisError } from "../domain/analysisErrorBase.js";
-import { analysisErrorWithCleanupFailure } from "../domain/analysisErrorCleanup.js";
+import { analysisErrorWithCleanupDependencies } from "../domain/analysisErrorCleanup.js";
 import { ProviderCleanupError } from "../domain/providerCleanupError.js";
-import { ArtifactReaderFailure } from "../artifacts/ArtifactReader.js";
 import {
+  ArtifactReaderFailure,
   ArtifactFileCancelled,
   ArtifactFileCleanupFailure,
   bindArtifactFileCleanup,
   withArtifactRegularFile,
-} from "../artifacts/ArtifactFileOperation.js";
+  ZipArtifactReader,
+} from "../resources/index.js";
 import { analysisClientFailureForOperation } from "../providers/AnalysisClientFailure.js";
-import { ZipArtifactReader } from "../artifacts/ZipArtifactReader.js";
-import type { DoctorProviderCheck } from "../application/Doctor.js";
+import type { DoctorFailureClassification } from "../ports/DoctorProviderInspection.js";
 import {
   JADX_JAR_CONFIGURATION_REMEDIATION,
   JADX_JAVA_PROBE_REMEDIATION,
@@ -49,12 +57,10 @@ import {
   JADX_UNSUPPORTED_HOST_REMEDIATION,
   JADX_WINDOWS_NATIVE_REMEDIATION,
 } from "./JadxRelease.js";
+import { errorMessage } from "../kernel/errorMessage.js";
 
-// Bound ZIP metadata allocation during discovery. The audited 0.7.1 JAR's
-// central directory occupies 2,294,350 bytes; class bodies are not read here.
 const JAR_METADATA_READ_MAX_BYTES = 8 * 1024 * 1024;
 
-/** Caller-supplied tools, resolved only when an Android operation is selected. */
 export interface JadxConfiguration {
   readonly jar: string;
   readonly java: string;
@@ -71,12 +77,6 @@ type ConfigurationFailureCode =
   | "version_unresolved"
   | "open_options_invalid";
 
-/**
- * Failure kinds tagged at the JADX configuration boundary. Availability
- * carries the boundary's remediation for a kind and the doctor adapter
- * projects its classification; neither reinterprets the phase/setting
- * evidence to derive them.
- */
 export type JadxFailureKind =
   | "windows_native_artifact"
   | "windows_native_runtime"
@@ -88,7 +88,6 @@ export type JadxFailureKind =
   | "java_probe"
   | "unsupported_host";
 
-/** Runtime mirror of JadxFailureKind for validating the loose diagnostics tag. */
 export const JADX_FAILURE_KINDS: readonly JadxFailureKind[] = [
   "windows_native_artifact",
   "windows_native_runtime",
@@ -101,7 +100,6 @@ export const JADX_FAILURE_KINDS: readonly JadxFailureKind[] = [
   "unsupported_host",
 ];
 
-/** The boundary-owned repair instruction for one tagged failure kind. */
 const jadxFailureRemediation = (kind: JadxFailureKind): string => {
   switch (kind) {
     case "windows_native_artifact":
@@ -115,7 +113,7 @@ const jadxFailureRemediation = (kind: JadxFailureKind): string => {
     case "operation_timeout":
       return JADX_OPERATION_TIMEOUT_REMEDIATION;
     case "jar":
-      return JADX_JAR_CONFIGURATION_REMEDIATION;
+      return toolSetupRemediation("jadx", JADX_JAR_CONFIGURATION_REMEDIATION);
     case "java_probe":
       return JADX_JAVA_PROBE_REMEDIATION;
     case "unsupported_host":
@@ -123,14 +121,10 @@ const jadxFailureRemediation = (kind: JadxFailureKind): string => {
   }
 };
 
-/**
- * Project the doctor classification for a failure kind. A null kind (an
- * untagged readiness failure) is classified as configuration drift.
- */
 export const jadxFailureClassification = (
   kind: JadxFailureKind | null,
   configured: boolean,
-): DoctorProviderCheck["classification"] => {
+): DoctorFailureClassification => {
   const drift = configured ? "config_drift" : "missing_analysis_engine";
   switch (kind) {
     case "windows_native_artifact":
@@ -162,11 +156,10 @@ class JadxConfigurationFailure extends Error {
   }
 }
 
-/** Inspect the same JAR and Java prerequisites that gate actual execution. */
 export const inspectJadxAvailability = async (
   environment: Readonly<Record<string, string | undefined>>,
   options: JadxJavaProbeOptions & {
-    /** Admitted runtime override; omission retains launch configuration. */
+    readonly host: HostPlatform;
     readonly operationTimeoutMs?: number | undefined;
   },
 ): Promise<ProviderAvailability> => {
@@ -177,6 +170,7 @@ export const inspectJadxAvailability = async (
     );
     const configuration = await readJadxConfigurationInputs(
       environment,
+      options.host,
       options.signal,
     );
     await validateJadxConfigurationContents(
@@ -198,10 +192,7 @@ export const inspectJadxAvailability = async (
     };
   } catch (cause) {
     if (cause instanceof JadxInterruption)
-      throw new AnalysisCancelledError(
-        options.operation ?? "inspect_jadx_configuration",
-        { cause: cause.reason },
-      );
+      throw jadxProbeCancellation(carriedReason(cause.reason), options);
     if (cause instanceof JadxConfigurationFailure)
       return {
         status: "unavailable",
@@ -216,10 +207,6 @@ export const inspectJadxAvailability = async (
   }
 };
 
-/**
- * Resolve the whole-operation deadline before any admission work starts, so
- * one value bounds the provider operation and each upstream call.
- */
 export const resolveJadxOperationTimeout = (
   environment: Readonly<Record<string, string | undefined>>,
   operation: AndroidOperation,
@@ -233,21 +220,20 @@ export const resolveJadxOperationTimeout = (
   }
 };
 
-/** Resolve caller-selected paths and JVM options without probing their contents. */
 export const resolveJadxConfigurationInputs = async (
   environment: Readonly<Record<string, string | undefined>>,
   operation: AndroidOperation,
+  host: HostPlatform,
   signal?: AbortSignal,
 ): Promise<JadxConfiguration> => {
   try {
-    return await readJadxConfigurationInputs(environment, signal);
+    return await readJadxConfigurationInputs(environment, host, signal);
   } catch (cause) {
     if (!(cause instanceof JadxConfigurationFailure)) throw cause;
     throw projectConfigurationFailure(operation, cause);
   }
 };
 
-/** Probe Java and archive prerequisites before starting a new engine session. */
 export const validateJadxConfiguration = async (
   configuration: JadxConfiguration,
   environment: Readonly<Record<string, string | undefined>>,
@@ -267,12 +253,13 @@ export const validateJadxConfiguration = async (
 
 const readJadxConfigurationInputs = async (
   environment: Readonly<Record<string, string | undefined>>,
+  host: HostPlatform,
   signal?: AbortSignal,
 ): Promise<JadxConfiguration> => {
   throwIfJadxInterrupted(signal);
-  requireSupportedHost();
+  requireSupportedHost(host, environment);
   const jar = await resolveJar(environment);
-  const java = await resolveJava(environment, signal);
+  const java = await resolveJava(environment, host.platform, signal);
   await requireJavaHomeExecutable(environment.JAVA_HOME, java);
   throwIfJadxInterrupted(signal);
   return { jar, java, jvmArguments: resolveJvmArguments(environment) };
@@ -301,6 +288,7 @@ const projectConfigurationFailure = (
     {
       cause,
       userMessage: cause.message,
+      remediationAction: jadxFailureRemediation(cause.kind),
       diagnostics: {
         ...facts,
         failure_kind: cause.kind,
@@ -340,14 +328,10 @@ const requireEngineArchive = async (
         options.signal,
         async ({ handle, initial }) => {
           try {
-            // Metadata enumeration borrows this descriptor. The file workflow
-            // alone owns admission, final close, cancellation and failed retry.
-            const reader = new ZipArtifactReader(
-              jar,
-              "zip",
-              JAR_METADATA_READ_MAX_BYTES,
-              { handle, initial },
-            );
+            const reader = new ZipArtifactReader(jar, "zip", {
+              maximumMetadataReadBytes: JAR_METADATA_READ_MAX_BYTES,
+              admitted: { handle, initial },
+            });
             const missing = new Set([
               "com/atxx/jhmcp/JadxSession.class",
               "com/atxx/jhmcp/SessionHolder.class",
@@ -402,31 +386,38 @@ const requireEngineArchive = async (
           ? archiveAnalysisFailure(jar, physical.outcome.cause, options)
           : physical.completionCancellation === undefined
             ? undefined
-            : archiveCancellation(
-                physical.completionCancellation.reason,
+            : jadxProbeCancellation(
+                carriedReason(physical.completionCancellation.reason),
                 options,
                 {
-                  archive_observation: {
-                    jar_path: jar,
-                    required_classes: true,
+                  diagnostics: {
+                    archive_observation: {
+                      jar_path: jar,
+                      required_classes: true,
+                    },
                   },
                 },
               );
       if (primary === undefined) throw cleanup;
-      throw analysisErrorWithCleanupFailure(
-        primary,
-        cleanup,
-        operation,
-      ).bindCleanupDependencies([primary, cleanup]);
+      throw analysisErrorWithCleanupDependencies(primary, cleanup, operation);
     }
     if (cause instanceof ArtifactFileCancelled) {
-      throw archiveCancellation(cause.fileCancellation.reason, options, {
-        archive_observation: { jar_path: jar, required_classes: true },
-      });
+      throw jadxProbeCancellation(
+        carriedReason(cause.fileCancellation.reason),
+        options,
+        {
+          diagnostics: {
+            archive_observation: { jar_path: jar, required_classes: true },
+          },
+        },
+      );
     }
     if (cause instanceof ArtifactReaderFailure) {
       if (cause.reason === "cancelled")
-        throw archiveCancellation(cause.cancellation?.reason, options);
+        throw jadxProbeCancellation(
+          carriedReason(cause.cancellation?.reason),
+          options,
+        );
       throw analysisClientFailureForOperation(cause, "jadx", operation);
     }
     if (
@@ -439,7 +430,7 @@ const requireEngineArchive = async (
 };
 
 const archiveInspectionFailure = (jar: string, cause: unknown) => {
-  const reason = cause instanceof Error ? cause.message : String(cause);
+  const reason = errorMessage(cause);
   return configurationFailure(
     "version_unresolved",
     `Cannot inspect REA_JADX_MCP_JAR ${jar} as a Java archive: ${reason}. ${JADX_JAR_CONFIGURATION_REMEDIATION}`,
@@ -461,7 +452,10 @@ const archiveAnalysisFailure = (
 ): AnalysisError => {
   if (cause instanceof AnalysisError) return cause;
   if (cause instanceof ArtifactReaderFailure && cause.reason === "cancelled")
-    return archiveCancellation(cause.cancellation?.reason, options);
+    return jadxProbeCancellation(
+      carriedReason(cause.cancellation?.reason),
+      options,
+    );
   return projectConfigurationFailure(
     options.operation ?? "inspect_jadx_configuration",
     cause instanceof JadxConfigurationFailure
@@ -470,49 +464,38 @@ const archiveAnalysisFailure = (
   );
 };
 
-const archiveCancellation = (
-  reason: unknown,
-  options: JadxJavaProbeOptions,
-  diagnostics?: Readonly<Record<string, JsonValue>>,
-) => {
-  const operation = options.operation ?? "inspect_jadx_configuration";
-  return options.operationDeadline?.signal.aborted === true &&
-    reason === options.operationDeadline.signal.reason
-    ? new AnalysisTimeoutError(operation, options.operationDeadline.timeoutMs, {
-        cause: reason,
-        diagnostics,
-        ...jadxOperationTimeoutGuidance(options.operationDeadline.timeoutMs),
-      })
-    : new AnalysisCancelledError(operation, { cause: reason, diagnostics });
-};
-
-const requireSupportedHost = (): void => {
-  if (process.platform === "linux" || process.platform === "darwin") return;
-  if (process.platform === "win32" && process.arch === "x64") {
-    const loaded = systemWindowsNativeAuthority();
+const requireSupportedHost = (
+  host: HostPlatform,
+  environment: Readonly<Record<string, string | undefined>>,
+): void => {
+  const { platform, architecture } = host;
+  if (isLinuxCompatiblePlatform(platform, environment) || platform === "darwin")
+    return;
+  if (platform === "win32" && architecture === "x64") {
+    const loaded = systemWindowsNativeAuthority(host);
     if (loaded.available) {
       if (loaded.authority.inspection.protocolStdin === true) return;
       throw configurationFailure(
         "runtime_missing",
         "The bundled Windows native artifact lacks owned protocol stdin; use a matching current Windows x64 REA package.",
         {
-          platform: process.platform,
-          architecture: process.arch,
+          platform: platform,
+          architecture: architecture,
           phase: "process-ownership",
           owned_protocol_stdin: false,
         },
         "windows_native_artifact",
       );
     }
-    const readiness = inspectWindowsNativeReadiness(process.platform, loaded);
+    const readiness = inspectWindowsNativeReadiness(platform, loaded);
     throw configurationFailure(
       readiness.available ? "runtime_unavailable" : readiness.code,
       readiness.available
         ? "Windows native readiness disagreed with the native loader result."
         : readiness.reason,
       {
-        platform: process.platform,
-        architecture: process.arch,
+        platform: platform,
+        architecture: architecture,
         phase: "process-ownership",
         owned_protocol_stdin: false,
         ...(readiness.available
@@ -533,8 +516,8 @@ const requireSupportedHost = (): void => {
   }
   throw configurationFailure(
     "unsupported_host",
-    `Android JADX subprocess ownership is unsupported on ${process.platform}/${process.arch}; use Linux, macOS, or Windows x64 with its bundled native controls.`,
-    { platform: process.platform },
+    `Android JADX subprocess ownership is unsupported on ${platform}/${architecture}; use Linux (including Termux on Android), macOS, or Windows x64 with its bundled native controls.`,
+    { platform: platform },
     "unsupported_host",
   );
 };
@@ -546,12 +529,10 @@ const resolveJar = async (
   if (jar === undefined)
     throw configurationFailure(
       "not_configured",
-      JADX_JAR_CONFIGURATION_REMEDIATION,
+      "REA_JADX_MCP_JAR is not set.",
       { jar_configured: false },
       "jar",
     );
-  // A supplied selection stays configured even when rejected, so callers can
-  // tell it from an omitted setting and see the exact value REA refused.
   if (!isAbsolute(jar))
     throw configurationFailure(
       "open_options_invalid",
@@ -573,7 +554,7 @@ const resolveJar = async (
     if (cause instanceof JadxConfigurationFailure) throw cause;
     throw configurationFailure(
       "executable_missing",
-      `Cannot read REA_JADX_MCP_JAR ${jar}: ${cause instanceof Error ? cause.message : String(cause)}`,
+      `Cannot read REA_JADX_MCP_JAR ${jar}: ${errorMessage(cause)}`,
       { jar_path: jar },
       "jar",
       cause,
@@ -583,32 +564,25 @@ const resolveJar = async (
 
 const resolveJava = async (
   environment: Readonly<Record<string, string | undefined>>,
+  platform: NodeJS.Platform,
   signal?: AbortSignal,
 ): Promise<string> => {
-  const executable = process.platform === "win32" ? "java.exe" : "java";
+  const windows = platform === "win32";
+  const executable = windows ? "java.exe" : "java";
   if (environment.JAVA_HOME === undefined) {
-    const windows = process.platform === "win32";
-    const path = windows
-      ? (Object.entries(environment).find(
-          ([key]) => key.toLowerCase() === "path",
-        )?.[1] ?? "")
-      : (environment.PATH ?? "/usr/bin:/bin");
-    // Resolve in the caller's directory once. The module probe and the engine
-    // run in different directories, and the selected executable also owns the
-    // retained session's cache identity. Empty POSIX PATH components select cwd.
-    const directories = path.split(delimiter);
-    for (const directory of windows
-      ? directories.filter((entry) => entry !== "")
-      : directories) {
+    const windowsSearch = windows
+      ? windowsPathCandidates(executable, environment)
+      : undefined;
+    const candidates: Iterable<PathSearchCandidate> =
+      windowsSearch === undefined
+        ? posixPathCandidates(executable, environment.PATH ?? "/usr/bin:/bin", {
+            relativeEntries: "resolve",
+          })
+        : windowsSearch.ok
+          ? windowsSearch.value
+          : [];
+    for (const { path: candidate } of candidates) {
       throwIfJadxInterrupted(signal);
-      // Windows PATH commonly quotes individual entries containing spaces.
-      const selected =
-        windows && directory.startsWith('"') && directory.endsWith('"')
-          ? directory.slice(1, -1)
-          : directory;
-      const candidate = windows
-        ? resolve(selected, executable)
-        : absoluteCallerPath(appendCallerPath(selected, executable));
       try {
         await access(
           candidate,
@@ -628,7 +602,7 @@ const resolveJava = async (
           continue;
         throw configurationFailure(
           "runtime_missing",
-          `Cannot inspect selected Java executable ${candidate}: ${errorText(cause)}`,
+          `Cannot inspect selected Java executable ${candidate}: ${errorMessage(cause)}`,
           { java_executable: candidate },
           "java_runtime",
           cause,
@@ -642,8 +616,12 @@ const resolveJava = async (
       "java_runtime",
     );
   }
-  if (isAbsolute(environment.JAVA_HOME))
-    return appendCallerPath(environment.JAVA_HOME, `bin/${executable}`);
+  if ((windows ? win32 : posix).isAbsolute(environment.JAVA_HOME))
+    return appendCallerPath(
+      environment.JAVA_HOME,
+      `bin/${executable}`,
+      platform,
+    );
   throw configurationFailure(
     "open_options_invalid",
     "JAVA_HOME must select an existing JDK by absolute path; omit it to use java on PATH.",
@@ -670,13 +648,36 @@ const requireJavaHomeExecutable = async (
     if (cause instanceof JadxConfigurationFailure) throw cause;
     throw configurationFailure(
       "runtime_missing",
-      `Cannot execute JAVA_HOME java ${java}: ${cause instanceof Error ? cause.message : String(cause)}`,
+      `Cannot execute JAVA_HOME java ${java}: ${errorMessage(cause)}`,
       { java_executable: java },
       "java_runtime",
       cause,
     );
   }
 };
+
+export const JADX_JVM_NUMERIC_MINIMUM = 1;
+
+export const JADX_JVM_DEFAULT = null;
+
+export const JADX_HEAP_MIB_MAXIMUM = Number.MAX_SAFE_INTEGER;
+
+export const JADX_ACTIVE_PROCESSOR_COUNT_MAXIMUM = 2_147_483_647;
+
+const jadxJvmBounds = (
+  name: "REA_JADX_HEAP_MIB" | "REA_JADX_ACTIVE_PROCESSOR_COUNT",
+) =>
+  name === "REA_JADX_HEAP_MIB"
+    ? {
+        defaultValue: JADX_JVM_DEFAULT,
+        minimum: JADX_JVM_NUMERIC_MINIMUM,
+        maximum: JADX_HEAP_MIB_MAXIMUM,
+      }
+    : {
+        defaultValue: JADX_JVM_DEFAULT,
+        minimum: JADX_JVM_NUMERIC_MINIMUM,
+        maximum: JADX_ACTIVE_PROCESSOR_COUNT_MAXIMUM,
+      };
 
 const resolveJvmArguments = (
   environment: Readonly<Record<string, string | undefined>>,
@@ -686,26 +687,32 @@ const resolveJvmArguments = (
     ["REA_JADX_HEAP_MIB", "-Xmx", "m"],
     ["REA_JADX_ACTIVE_PROCESSOR_COUNT", "-XX:ActiveProcessorCount=", ""],
   ] as const) {
-    const value = environment[name];
-    if (value === undefined) continue;
-    if (!/^[1-9]\d*$/u.test(value) || !Number.isSafeInteger(Number(value)))
+    const bounds = jadxJvmBounds(name);
+    const selected =
+      environment[name] ??
+      (bounds.defaultValue === null ? undefined : String(bounds.defaultValue));
+    if (selected === undefined) continue;
+    const parsed =
+      /^[1-9]\d*$/u.test(selected) && Number.isSafeInteger(Number(selected))
+        ? Number(selected)
+        : undefined;
+    if (parsed === undefined || parsed < bounds.minimum)
       throw configurationFailure(
         "open_options_invalid",
-        `${name} must be a positive safe integer; received ${value}.`,
-        { setting: name, value },
+        `${name} must be a positive safe integer; received ${selected}.`,
+        { setting: name, value: selected },
         "jvm_options",
       );
-    if (
-      name === "REA_JADX_ACTIVE_PROCESSOR_COUNT" &&
-      Number(value) > 2_147_483_647
-    )
+    if (parsed > bounds.maximum)
       throw configurationFailure(
         "open_options_invalid",
-        `${name} exceeds the JVM's signed 32-bit processor-count range.`,
-        { setting: name, value },
+        name === "REA_JADX_ACTIVE_PROCESSOR_COUNT"
+          ? `${name} exceeds the JVM's signed 32-bit processor-count range.`
+          : `${name} must be a positive safe integer; received ${selected}.`,
+        { setting: name, value: selected },
         "jvm_options",
       );
-    result.push(`${prefix}${value}${suffix}`);
+    result.push(`${prefix}${selected}${suffix}`);
   }
   return result;
 };
@@ -721,7 +728,7 @@ const readOperationTimeout = (
   if (parsed.success) return parsed.data;
   throw configurationFailure(
     "open_options_invalid",
-    `REA_JADX_OPERATION_TIMEOUT_MS must be a decimal millisecond count from 1 to 2147483647; received ${value}.`,
+    `REA_JADX_OPERATION_TIMEOUT_MS must be a decimal millisecond count from 1 to ${String(MAX_NODE_TIMER_DELAY_MS)}; received ${value}.`,
     { setting: "REA_JADX_OPERATION_TIMEOUT_MS", value },
     "operation_timeout",
   );
@@ -740,6 +747,7 @@ const inspectJavaRuntime = async (
       failure.message,
       failure.diagnostics,
       failure.kind,
+      failure.inspectionFailure,
     );
   }
 };
@@ -758,6 +766,3 @@ const configurationFailure = (
     kind,
     cause === undefined ? undefined : { cause },
   );
-
-const errorText = (cause: unknown): string =>
-  cause instanceof Error ? cause.message : String(cause);

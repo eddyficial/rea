@@ -22,7 +22,7 @@ import {
 import { resolvedAnalysisError } from "../../../../src/domain/analysisErrorBase.js";
 import { parseBinaryTarget } from "../../../../src/application/BinaryTargetResolver.js";
 import { NativeMacOSProvider } from "../../../../src/native/NativeMacOSProvider.js";
-import { ArtifactResourceScope } from "../../../../src/artifacts/ArtifactResourceScope.js";
+import { ArtifactResourceScope } from "../../../../src/resources/ArtifactResourceScope.js";
 import {
   withSignatureTarget,
   verifySignatureTarget,
@@ -31,7 +31,7 @@ import {
   NativeCommandFailure,
   XcrunCommandRunner,
   type NativeCommandRunner,
-} from "../../../../src/native/CommandRunner.js";
+} from "../../../../src/providers/NativeCommandRunner.js";
 import { inspectSignatureSchema } from "../../../../src/domain/native/nativeInspection.js";
 import { err, ok } from "../../../../src/domain/result.js";
 import { projectAnalysisError } from "../../../../src/domain/analysisErrorProjection.js";
@@ -39,13 +39,8 @@ import { createTestTempDirectory } from "../../../fixtures/temporaryDirectory.js
 
 const CONTENT = "registered executable bytes";
 const runFile = promisify(execFile);
-// Respect the caller's selected developer tools without passing the ambient environment.
 const realXcrunRunner = () =>
-  new XcrunCommandRunner(
-    process.env.DEVELOPER_DIR === undefined
-      ? {}
-      : { DEVELOPER_DIR: process.env.DEVELOPER_DIR },
-  );
+  new XcrunCommandRunner({ ...process.env, xcrun_nocache: "1" });
 const fixture = async () => {
   const directory = await createTestTempDirectory("rea-signature-binding-");
   const path = join(directory, "program");
@@ -95,10 +90,11 @@ const registerSignatureObservationCases = () => {
       signed: true,
       identifier: "com.example.fixture",
       designated_requirement: "identifier com.example.fixture",
-      limitations: expect.arrayContaining([
-        "Inspected a digest-verified Mach-O byte snapshot; filesystem-bound signing context and trust validation are not examined.",
-        expect.stringContaining("Partial signature coverage:"),
-      ]),
+      slices: {
+        architectures: target.availableArchitectures,
+        checked: target.availableArchitectures,
+        unsigned: [],
+      },
     });
   });
 
@@ -180,8 +176,6 @@ const registerSignatureIdentityGuardCases = () => {
         else if (change === "rewrite") {
           const before = await lstat(path);
           await writeFile(path, CONTENT);
-          // Identical writes may share a filesystem clock tick. Make the
-          // metadata change observed by the target guard explicit.
           await utimes(path, before.atimeMs / 1000, before.mtimeMs / 1000 + 1);
         } else {
           const replacement = `${path}.replacement`;
@@ -263,7 +257,7 @@ it.each([
     const { path, target } = await fixture();
     const replay = new NativeFixtureRunner();
     const unsigned: NativeCommandRunner = {
-      async run(tool, args, options) {
+      async run(tool, args) {
         const diagnostic = `${args.at(-1)}: code object is not signed at all\n`;
         const capture = await new NativeFixtureRunner(
           { codesign: diagnostic },
@@ -379,10 +373,12 @@ it("returns typed cancellation at binding entry and final verification", async (
     ok: false,
     error: { _tag: "AnalysisCancelledError" },
   });
-  await withSignatureTarget(
+  let inspected = false;
+  const finalVerification = await withSignatureTarget(
     target,
     new ArtifactResourceScope(),
     async (binding) => {
+      inspected = true;
       const result = await verifySignatureTarget(target, binding, signal);
       expect(result).toMatchObject({
         ok: false,
@@ -391,6 +387,11 @@ it("returns typed cancellation at binding entry and final verification", async (
       return result.ok ? ok(signatureInspectionFixture()) : result;
     },
   );
+  expect(inspected).toBe(true);
+  expect(finalVerification).toMatchObject({
+    ok: false,
+    error: { _tag: "AnalysisCancelledError" },
+  });
 });
 
 it("preserves cancellation after a capture instead of classifying it as invalid output", async () => {
@@ -552,8 +553,8 @@ it.skipIf(process.platform !== "darwin")(
       ...(universal
         ? [selectedArchitecture, selectedArchitecture, selectedArchitecture]
         : [null, null, null]),
-      ...(universal && target.availableArchitectures.length > 1
-        ? target.availableArchitectures.map(toolName)
+      ...(universal && names.length > 1
+        ? names.map((name) => (name === "arm64e.x1" ? "16777228,12" : name))
         : []),
     ]);
     expect(parsed.provenance.every(({ exit }) => exit.code === 1)).toBe(true);
@@ -597,10 +598,12 @@ it("copies and hashes the same bytes across multiple snapshot chunks", async () 
   const bytes = Buffer.alloc(128 * 1024 + 13, 42);
   await writeFile(path, bytes);
   const target = await nativeMachoTargetForFile(path);
-  await withSignatureTarget(
+  let inspected = false;
+  const result = await withSignatureTarget(
     target,
     new ArtifactResourceScope(),
     async (binding) => {
+      inspected = true;
       expect(Buffer.compare(await readFile(binding.snapshotPath), bytes)).toBe(
         0,
       );
@@ -608,6 +611,9 @@ it("copies and hashes the same bytes across multiple snapshot chunks", async () 
       return verified.ok ? ok(signatureInspectionFixture()) : verified;
     },
   );
+  expect(inspected).toBe(true);
+  if (!result.ok) throw result.error;
+  expect(result.value).toEqual(signatureInspectionFixture());
 });
 
 it.skipIf(process.platform === "win32")(
@@ -684,6 +690,10 @@ it.skipIf(process.platform !== "darwin")(
     const target = admitted.value;
     if (target.kind !== "executable")
       throw new Error("Expected the copied system executable");
+    const slices =
+      target.format === "mach-o-universal"
+        ? (target.universalSlices ?? [])
+        : [];
     const real = realXcrunRunner();
     let capturedPath: string | undefined;
     const runner: NativeCommandRunner = {
@@ -720,12 +730,7 @@ it.skipIf(process.platform !== "darwin")(
     ).toEqual(
       Array.from(
         {
-          length:
-            3 +
-            (target.format === "mach-o-universal" &&
-            target.availableArchitectures.length > 1
-              ? target.availableArchitectures.length
-              : 0),
+          length: 3 + (slices.length > 1 ? slices.length : 0),
         },
         () => "$ARTIFACT",
       ),
@@ -789,5 +794,6 @@ for (const cleanupFails of [false, true])
       _tag: "AnalysisCancelledError",
       cause: reason,
     });
+    expect(resolvedAnalysisError(result.error).cause).toBe(reason);
     await expect(lstat(root)).rejects.toMatchObject({ code: "ENOENT" });
   });

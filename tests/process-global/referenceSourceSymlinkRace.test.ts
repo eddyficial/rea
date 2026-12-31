@@ -57,12 +57,13 @@ import {
   readFile,
   rename,
   unlink,
+  utimes,
   writeFile,
   symlink,
 } from "node:fs/promises";
 import { join } from "node:path";
 import { createTestTempDirectory } from "../fixtures/temporaryDirectory.js";
-import { ArtifactResourceScope } from "../../src/artifacts/ArtifactResourceScope.js";
+import { ArtifactResourceScope } from "../../src/resources/ArtifactResourceScope.js";
 import { importReferenceSource } from "../../src/application/ReferenceSourceImport.js";
 import { readReferenceSource } from "../../src/reference/ReferenceSourceReader.js";
 
@@ -106,8 +107,6 @@ it.skipIf(process.platform === "win32").each(["reader", "import"] as const)(
       await resources.close();
     }
 
-    // The hook establishes scheduling; this assertion verifies the host's real
-    // readlink syscall reports the replacement as EINVAL.
     expect(race.actualErrno).toBe("EINVAL");
     expect(thrown).toBeUndefined();
     expect(read?.ok ?? imported?.ok, JSON.stringify(imported)).toBe(true);
@@ -164,6 +163,7 @@ it.skipIf(process.platform === "win32").each(["contents", "root"] as const)(
     await mkdir(root);
     const source = join(root, "source.txt");
     await writeFile(source, "already observed source");
+    if (changed === "contents") await utimes(root, 1, 1);
     race.directory = root;
     race.afterDirectoryClose = () =>
       changed === "contents"

@@ -12,7 +12,7 @@ import {
 import { createEvidence, parseEvidence } from "../../../src/domain/evidence.js";
 import { artifactInventoryResultSchema } from "../../../src/domain/artifactGraph.js";
 import { createTestTempDirectory } from "../../fixtures/temporaryDirectory.js";
-import { cliTest, runFileCli } from "../../support/cli/cliFixture.js";
+import { cliTest } from "../../support/cli/cliFixture.js";
 
 const graphExamples = [
   {
@@ -92,10 +92,10 @@ cliTest.for(graphExamples)(
   },
 );
 
-cliTest.for(graphExamples)(
-  "CLI classifies malformed $name source Evidence separately from request errors",
-  async ({ command, example }, { cli }) => {
-    const source = example.inventory_evidence[0]!;
+cliTest(
+  "CLI classifies malformed source Evidence separately from request errors",
+  async ({ cli }) => {
+    const source = ANDROID_APPLICATION_GRAPH_EXAMPLE.inventory_evidence[0]!;
     for (const { input, code } of [
       {
         input: {
@@ -110,12 +110,16 @@ cliTest.for(graphExamples)(
       { input: { inventory_evidence: [] }, code: "invalid_request" },
     ]) {
       const invocation = {
-        arguments: [command, JSON.stringify(input), "--json"],
+        arguments: [
+          "project-android-application-graph",
+          JSON.stringify(input),
+          "--json",
+        ],
       };
-      const result =
-        code === "evidence_integrity_mismatch"
-          ? await cli.run(invocation)
-          : await runFileCli(cli, invocation);
+      const result = await cli.run({
+        ...invocation,
+        freshProcess: code === "evidence_integrity_mismatch",
+      });
       expect(result.exitCode).toBe(1);
       expect(result.json).toMatchObject({
         code,

@@ -1,8 +1,13 @@
+import { statSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
+import { Budget } from "../domain/budget.js";
 import { jsonParts } from "../domain/jsonSerialization.js";
+import { decodeStrictUtf8 } from "../domain/strictUtf8.js";
 import {
+  DEFAULT_SQLITE_INPUT_BYTES,
   SQLITE_ROW_LIMIT_DEFAULT,
+  sqliteCatalogSpelling,
   sqliteSchemaHasObjectDeclaration,
   sqliteSchemaScope,
   type InspectSqliteDatabaseInput,
@@ -10,15 +15,17 @@ import {
   type SqliteValue,
 } from "../domain/sqlite/sqliteDatabase.js";
 import {
+  SQLITE_CORRUPT,
   SQLITE_DATABASE_LIMITS,
+  SQLITE_ERROR,
+  SQLITE_TOOBIG,
   SqliteColumnEvaluationFailure,
   SqliteColumnLimitFailure,
   SqliteInspectionFailure,
+  SqliteNotADatabaseFailure,
   sqlitePrimaryResultCode,
 } from "./SqliteDatabaseLimits.js";
-
-/** SQLite's generic SQL error, raised while compiling or evaluating an expression. */
-const SQLITE_ERROR = 1;
+import { errorMessage } from "../kernel/errorMessage.js";
 
 const natural = z
   .bigint()
@@ -33,7 +40,6 @@ const schemaRow = z.object({
   sql: z.instanceof(Uint8Array).nullable().optional(),
 });
 const tableRow = z.object({
-  schema: z.string(),
   display_name: z.string(),
   name: z.instanceof(Uint8Array),
   type: z.enum(["table", "view", "virtual", "shadow"]),
@@ -60,11 +66,47 @@ const arrayRow = z.array(
     z.custom<number>(
       (value) => typeof value === "number" && !Number.isNaN(value),
     ),
-    z.string(),
+    z.instanceof(Uint8Array),
   ]),
 );
 const encodingSchema = z.enum(["UTF-8", "UTF-16le", "UTF-16be"]);
 const cellByteLengths = z.array(z.bigint().nonnegative());
+type ArrayRowValue = z.output<typeof arrayRow>[number];
+
+const parseCellByteLengthsFast = (raw: unknown): bigint[] => {
+  if (Array.isArray(raw)) {
+    let valid = true;
+    for (let index = 0; index < raw.length; index += 1) {
+      const value = raw[index];
+      if (typeof value !== "bigint" || value < 0n) {
+        valid = false;
+        break;
+      }
+    }
+    if (valid) return raw as bigint[];
+  }
+  return cellByteLengths.parse(raw);
+};
+
+const parseArrayRowFast = (raw: unknown): ArrayRowValue[] => {
+  if (Array.isArray(raw)) {
+    let valid = true;
+    for (let index = 0; index < raw.length; index += 1) {
+      const value = raw[index];
+      if (
+        value !== null &&
+        typeof value !== "bigint" &&
+        !(value instanceof Uint8Array) &&
+        !(typeof value === "number" && !Number.isNaN(value))
+      ) {
+        valid = false;
+        break;
+      }
+    }
+    if (valid) return raw as ArrayRowValue[];
+  }
+  return arrayRow.parse(raw);
+};
 type DatabaseEncoding = z.output<typeof encodingSchema>;
 type Inspection = Pick<
   SqliteDatabase,
@@ -72,43 +114,62 @@ type Inspection = Pick<
 >;
 type SelectedTableFacts = Pick<
   SqliteDatabase["schema"]["tables"][number],
-  "name" | "kind" | "columns"
->;
+  "name" | "kind" | "columns" | "without_rowid"
+> & {
+  readonly orderKey?: RowKeyFacts;
+};
+
+const replyExhausted = (): SqliteInspectionFailure =>
+  new SqliteInspectionFailure(
+    "output-limit",
+    "Complete SQLite evidence exceeds the 16 MiB JSON reply budget; no partial success was returned.",
+  );
+
+const DIRECT_ROW_JSON_BYTES = 16 * 1024;
+const CELL_JSON_FIXED_BYTES_UPPER_BOUND = 128;
+const CELL_JSON_BYTES_PER_PAYLOAD_BYTE_UPPER_BOUND = 8;
 
 class OutputBudget {
-  #bytes = 1024;
-  retain(value: unknown): void {
-    // Count bounded encoded parts, including escapes, without allocating a
-    // document-sized string just to decide whether it fits the reply.
-    this.#bytes += 1;
-    for (const part of jsonParts(value)) {
-      this.#bytes += Buffer.byteLength(part);
-      if (this.#bytes > SQLITE_DATABASE_LIMITS.outputBytes)
-        throw new SqliteInspectionFailure(
-          "output-limit",
-          "Complete SQLite evidence exceeds the 16 MiB JSON reply budget; no partial success was returned.",
-        );
-    }
+  readonly #bytes = new Budget(SQLITE_DATABASE_LIMITS.outputBytes);
+  constructor() {
+    this.#bytes.charge(1024, replyExhausted);
   }
-  beforeDecode(row: z.output<typeof arrayRow>): void {
-    let minimumBytes = this.#bytes;
+  retain(value: unknown): void {
+    this.#bytes.charge(1, replyExhausted);
+    for (const part of jsonParts(value))
+      this.#bytes.charge(Buffer.byteLength(part), replyExhausted);
+  }
+  retainRow(row: SqliteValue[], payloadBytes: number): void {
+    const maximumEncodedBytes =
+      2 +
+      row.length * CELL_JSON_FIXED_BYTES_UPPER_BOUND +
+      payloadBytes * CELL_JSON_BYTES_PER_PAYLOAD_BYTE_UPPER_BOUND;
+    if (maximumEncodedBytes > DIRECT_ROW_JSON_BYTES) {
+      this.retain(row);
+      return;
+    }
+    this.#bytes.charge(
+      1 + Buffer.byteLength(JSON.stringify(row)),
+      replyExhausted,
+    );
+  }
+  beforeDecode(row: z.output<typeof arrayRow>): number {
+    let payloadBytes = 0;
     for (const value of row)
-      if (typeof value === "string") minimumBytes += Buffer.byteLength(value);
-    if (minimumBytes > SQLITE_DATABASE_LIMITS.outputBytes)
+      if (value instanceof Uint8Array) payloadBytes += value.length - 1;
+    if (payloadBytes * 2 > this.#bytes.remaining)
       throw new SqliteInspectionFailure(
         "output-limit",
         "Selected cells exceed the 16 MiB reply budget before text/hex expansion.",
       );
+    return payloadBytes;
   }
   beforeProjection(lengths: readonly bigint[]): void {
     const encodedBytes = lengths.reduce(
       (total, length) => total + length * 2n,
       BigInt(lengths.length * 64),
     );
-    if (
-      encodedBytes + BigInt(this.#bytes) >
-      BigInt(SQLITE_DATABASE_LIMITS.outputBytes)
-    )
+    if (encodedBytes > BigInt(this.#bytes.remaining))
       throw new SqliteInspectionFailure(
         "output-limit",
         "Selected row byte lengths exceed the 16 MiB reply budget before hex projection.",
@@ -122,8 +183,6 @@ const missingSelectedTable = (name: string): SqliteInspectionFailure =>
     "selection",
     `Selected ordinary table does not exist with that exact name: ${name}`,
   );
-// SQLite folds only ASCII letters when matching identifiers. Fold stored
-// bytes so replacement decoding cannot make distinct names share an identity.
 const sqliteNameBytesKey = (name: Uint8Array): string =>
   Buffer.from(name).toString("hex");
 const sqliteIdentifierBytesKey = (
@@ -149,28 +208,39 @@ const sqliteIdentifierBytesKey = (
   }
   return bytes.toString("hex");
 };
+interface Snapshot {
+  readonly connection: DatabaseSync;
+  readonly schema: string;
+}
+
 const sqliteNameBytes = (
-  db: DatabaseSync,
+  snapshot: Snapshot,
   name: string,
 ): Uint8Array | undefined => {
   const row = z
     .object({ name: z.instanceof(Uint8Array) })
     .optional()
     .parse(
-      db
+      snapshot.connection
         .prepare(
-          "SELECT CAST(name AS BLOB) AS name FROM temp.pragma_table_list WHERE schema = 'main' AND name = ? COLLATE BINARY",
+          "SELECT CAST(name AS BLOB) AS name FROM temp.pragma_table_list WHERE schema = ? AND name = ? COLLATE BINARY",
         )
-        .get(name),
+        .get(snapshot.schema, name),
     );
   return row?.name;
 };
-const textEncoding = (encoding: DatabaseEncoding): string =>
-  encoding === "UTF-8"
-    ? "utf-8"
-    : encoding === "UTF-16le"
-      ? "utf-16le"
-      : "utf-16be";
+const FATAL_UTF16_DECODERS: Readonly<
+  Record<Exclude<DatabaseEncoding, "UTF-8">, TextDecoder>
+> = {
+  "UTF-16le": new TextDecoder("utf-16le", { fatal: true, ignoreBOM: true }),
+  "UTF-16be": new TextDecoder("utf-16be", { fatal: true, ignoreBOM: true }),
+};
+
+const LENIENT_TEXT_DECODERS: Readonly<Record<DatabaseEncoding, TextDecoder>> = {
+  "UTF-8": new TextDecoder("utf-8", { ignoreBOM: true }),
+  "UTF-16le": new TextDecoder("utf-16le", { ignoreBOM: true }),
+  "UTF-16be": new TextDecoder("utf-16be", { ignoreBOM: true }),
+};
 
 const decodeSchemaText = (
   value: Uint8Array,
@@ -178,16 +248,38 @@ const decodeSchemaText = (
   label: string,
 ): string => {
   try {
-    return new TextDecoder(textEncoding(encoding), {
-      fatal: true,
-      ignoreBOM: true,
-    }).decode(value);
+    return encoding === "UTF-8"
+      ? decodeStrictUtf8(value, "preserve")
+      : FATAL_UTF16_DECODERS[encoding].decode(value);
   } catch (cause: unknown) {
     throw new SqliteInspectionFailure(
-      "format",
-      `SQLite schema ${label} contains malformed ${encoding} text: ${cause instanceof Error ? cause.message : String(cause)}`,
+      "malformed",
+      `SQLite schema ${label} contains malformed ${encoding} text: ${errorMessage(cause)}`,
     );
   }
+};
+
+const TEXT_CELL = 0;
+const BLOB_CELL = 1;
+
+const registerCellBytes = (db: DatabaseSync): void => {
+  db.function(
+    "rea_cell_bytes",
+    { deterministic: true, directOnly: true },
+    (kind, bytes) => {
+      if (
+        (kind !== TEXT_CELL && kind !== BLOB_CELL) ||
+        !(bytes instanceof Uint8Array)
+      )
+        throw new TypeError(
+          "Expected a text or blob cell and its stored bytes",
+        );
+      const result = Buffer.allocUnsafe(bytes.length + 1);
+      result[0] = kind;
+      result.set(bytes, 1);
+      return result;
+    },
+  );
 };
 
 const cell = (
@@ -209,30 +301,23 @@ const cell = (
               ? "-0"
               : value,
     };
-  const hex = value.slice(1).toLowerCase();
-  if (!/^(?:[0-9a-f]{2})*$/.test(hex))
-    throw new SqliteInspectionFailure(
-      "format",
-      "SQLite returned an invalid encoded cell.",
-    );
-  if (value[0] === "b") return { type: "blob", hex };
-  if (value[0] !== "t")
-    throw new SqliteInspectionFailure(
-      "format",
-      "SQLite returned an unknown encoded cell type.",
-    );
+  const bytes = Buffer.from(
+    value.buffer,
+    value.byteOffset + 1,
+    value.byteLength - 1,
+  );
+  if (value[0] === BLOB_CELL)
+    return { type: "blob", hex: bytes.toString("hex") };
   return {
     type: "text",
-    value: new TextDecoder(textEncoding(encoding), { ignoreBOM: true }).decode(
-      Buffer.from(hex, "hex"),
-    ),
-    bytes_hex: hex,
+    value: LENIENT_TEXT_DECODERS[encoding].decode(bytes),
+    bytes_hex: bytes.toString("hex"),
     encoding,
   };
 };
 
 const readColumns = (
-  db: DatabaseSync,
+  snapshot: Snapshot,
   name: string,
   context: {
     readonly budget: OutputBudget;
@@ -242,28 +327,19 @@ const readColumns = (
 ): SqliteDatabase["schema"]["tables"][number]["columns"] => {
   const { budget, encoding, selectedColumns } = context;
   const columns: SqliteDatabase["schema"]["tables"][number]["columns"] = [];
-  // This private read-only connection has an empty temp schema. Qualifying the
-  // built-in there prevents stored main tables/views from shadowing it; the
-  // final argument selects main's metadata. Decode bytes before names become
-  // SQL identifiers. Inventory-only row subsets compare exact encoded names
-  // first, so an unrelated malformed identifier cannot alias a requested one.
   const selection =
     selectedColumns === undefined
       ? ""
       : " WHERE CAST(name AS BLOB) IN (SELECT CAST(value AS BLOB) FROM temp.json_each(?))";
-  // One bound data value keeps metadata selection independent of SQL-variable
-  // capacity. SQLite owns conversion into the database encoding, and filters
-  // before projecting unrelated column definitions. Row projections still keep
-  // the caller's order/repetitions and enforce the native result-column limit.
   const parameters =
     selectedColumns === undefined
-      ? [name]
-      : [name, JSON.stringify([...new Set(selectedColumns)])];
-  for (const raw of db
+      ? []
+      : [JSON.stringify([...new Set(selectedColumns)])];
+  for (const raw of snapshot.connection
     .prepare(
-      `SELECT cid, CAST(name AS BLOB) AS name, CAST(type AS BLOB) AS type, "notnull", CAST(dflt_value AS BLOB) AS dflt_value, pk, hidden FROM temp.pragma_table_xinfo(?, 'main')${selection}`,
+      `SELECT cid, CAST(name AS BLOB) AS name, CAST(type AS BLOB) AS type, "notnull", CAST(dflt_value AS BLOB) AS dflt_value, pk, hidden FROM temp.pragma_table_xinfo(?, ?)${selection}`,
     )
-    .iterate(...parameters)) {
+    .iterate(name, snapshot.schema, ...parameters)) {
     const value = columnRow.parse(raw);
     const column = {
       cid: value.cid,
@@ -280,12 +356,127 @@ const readColumns = (
     budget.retain(column);
     columns.push(column);
   }
-  // Sort only retained facts, without copying untrusted text into native sorter records.
   return columns.sort((left, right) => left.cid - right.cid);
 };
 
+type RowKeyFacts = {
+  readonly primaryKeyColumns: readonly string[];
+  readonly rowidAlias: string | undefined;
+};
+
+const ROWID_ALIASES = ["rowid", "_rowid_", "oid"] as const;
+
+const ASCII_CHARACTER_BYTES: Readonly<Record<DatabaseEncoding, number>> = {
+  "UTF-8": 1,
+  "UTF-16le": 2,
+  "UTF-16be": 2,
+};
+
+const asciiLower = (
+  bytes: Uint8Array,
+  encoding: DatabaseEncoding,
+): string | undefined => {
+  const text = LENIENT_TEXT_DECODERS[encoding].decode(bytes);
+  return /\P{ASCII}/u.test(text) ? undefined : text.toLowerCase();
+};
+
+const readPrimaryKeyIndexName = (
+  snapshot: Snapshot,
+  table: string,
+): Uint8Array | undefined => {
+  const index = snapshot.connection
+    .prepare(
+      "SELECT CAST(name AS BLOB) AS name FROM temp.pragma_index_list(?, ?) WHERE origin = 'pk'",
+    )
+    .get(table, snapshot.schema);
+  return z
+    .object({ name: z.instanceof(Uint8Array) })
+    .optional()
+    .parse(index)?.name;
+};
+
+const readDeclaredRowidAlias = (
+  snapshot: Snapshot,
+  table: string,
+  name: Uint8Array | undefined,
+  encoding: DatabaseEncoding,
+): string | undefined => {
+  if (
+    name === undefined ||
+    readPrimaryKeyIndexName(snapshot, table) !== undefined
+  )
+    return undefined;
+  try {
+    return decodeSchemaText(name, encoding, "rowid alias");
+  } catch (cause: unknown) {
+    if (cause instanceof SqliteInspectionFailure) return undefined;
+    throw cause;
+  }
+};
+
+const readRowKeyFacts = (
+  snapshot: Snapshot,
+  name: string,
+  encoding: DatabaseEncoding,
+): RowKeyFacts => {
+  const maximumAliasBytes =
+    Math.max(...ROWID_ALIASES.map((alias) => alias.length)) *
+    ASCII_CHARACTER_BYTES[encoding];
+
+  const row = z
+    .object({ wr: z.union([z.bigint(), z.number()]) })
+    .optional()
+    .parse(
+      snapshot.connection
+        .prepare(
+          "SELECT wr FROM temp.pragma_table_list WHERE schema = ? AND name = ?",
+        )
+        .get(snapshot.schema, name) ?? undefined,
+    );
+  const withoutRowid = row !== undefined && row.wr !== 0 && row.wr !== 0n;
+  const shadowed = new Set<string>();
+  const primaryKeyColumns: string[] = [];
+  let declaredKey: Uint8Array | undefined;
+  for (const raw of snapshot.connection
+    .prepare(
+      "SELECT cid, CAST(name AS BLOB) AS name, pk FROM temp.pragma_table_xinfo(?, ?) WHERE hidden IN (0, 2, 3) ORDER BY cid",
+    )
+    .iterate(name, snapshot.schema)) {
+    const value = z
+      .object({
+        cid: z.union([z.bigint(), z.number()]),
+        name: z.instanceof(Uint8Array),
+        pk: z.union([z.bigint(), z.number()]),
+      })
+      .parse(raw);
+    const alias =
+      value.name.length <= maximumAliasBytes
+        ? asciiLower(value.name, encoding)
+        : undefined;
+    if (
+      alias !== undefined &&
+      (ROWID_ALIASES as readonly string[]).includes(alias)
+    )
+      shadowed.add(alias);
+    const pk = Number(value.pk);
+    if (pk <= 0) continue;
+    if (withoutRowid) {
+      primaryKeyColumns.push(
+        decodeSchemaText(value.name, encoding, "primary key column"),
+      );
+    } else if (pk === 1) {
+      declaredKey = value.name;
+    }
+  }
+  const rowidAlias = withoutRowid
+    ? undefined
+    : (ROWID_ALIASES.find((spelling) => !shadowed.has(spelling)) ??
+      readDeclaredRowidAlias(snapshot, name, declaredKey, encoding));
+  return { primaryKeyColumns, rowidAlias };
+};
+
 const readSchema = (
-  db: DatabaseSync,
+  snapshot: Snapshot,
   input: InspectSqliteDatabaseInput,
   context: {
     readonly budget: OutputBudget;
@@ -307,7 +498,9 @@ const readSchema = (
   let selectedTable: SelectedTableFacts | undefined;
   const metadata = new Map<string, z.output<typeof tableRow>>();
   const selectedBytes =
-    selectedName === undefined ? undefined : sqliteNameBytes(db, selectedName);
+    selectedName === undefined
+      ? undefined
+      : sqliteNameBytes(snapshot, sqliteCatalogSpelling(selectedName));
   const selectedKey =
     selectedBytes === undefined ? undefined : sqliteNameBytesKey(selectedBytes);
   const selectedIdentifierKey =
@@ -321,22 +514,15 @@ const readSchema = (
         ? Buffer.from([0x5f, 0])
         : Buffer.from([0, 0x5f]);
   const unresolvedVirtualTables: { name: string; prefix: string }[] = [];
-  // Names bound eventual output only when the whole catalog is requested.
-  // Selected scope retains one table and at most one possible shadow parent;
-  // unrelated names are examined without retaining them or charging the reply.
   const catalogNameBudget = new OutputBudget();
-  for (const raw of db
+  for (const raw of snapshot.connection
     .prepare(
-      "SELECT schema, name AS display_name, CAST(name AS BLOB) AS name, type, ncol, wr, strict FROM temp.pragma_table_list WHERE schema = 'main'",
+      "SELECT name AS display_name, CAST(name AS BLOB) AS name, type, ncol, wr, strict FROM temp.pragma_table_list WHERE schema = ?",
     )
-    .iterate()) {
+    .iterate(snapshot.schema)) {
     const value = tableRow.parse(raw);
     const nameKey = sqliteNameBytesKey(value.name);
     if (selectedName === undefined) {
-      // The private hex key grows with the database encoding, but is never
-      // returned. Admit catalog names by their decoded JSON representation;
-      // display text is used only for this lower bound, never for identity.
-      // Stored schema bytes still undergo strict decoding below.
       catalogNameBudget.retain(value.display_name);
       metadata.set(nameKey, value);
     } else if (nameKey === selectedKey) {
@@ -353,12 +539,11 @@ const readSchema = (
         unresolvedVirtualTables.push({ name: virtualName, prefix });
     }
   }
-  // A trigger stores its target as written in CREATE TRIGGER, which SQLite
-  // resolves by ASCII case folding; report the stored table or view name.
-  // A selected-table scan returns only the selected table's dependents, and
-  // other scopes fold stored names once, only when a spelling differs.
   let foldedNames: Map<string, string> | undefined;
-  const triggerTable = (written: string, writtenBytes: Uint8Array): string => {
+  const dependentTable = (
+    written: string,
+    writtenBytes: Uint8Array,
+  ): string => {
     if (selectedName !== undefined) return selectedName;
     foldedNames ??= new Map(
       [...metadata.values()].flatMap((listed) => {
@@ -370,11 +555,9 @@ const readSchema = (
         } catch (cause: unknown) {
           if (
             !(cause instanceof SqliteInspectionFailure) ||
-            cause.reason !== "format"
+            cause.reason !== "malformed"
           )
             throw cause;
-          // The catalog walk reports malformed names at the schema row. Never
-          // use SQLite's replacement-decoded display alias for identity.
           return [];
         }
       }),
@@ -404,11 +587,10 @@ const readSchema = (
       : selectedBytes === undefined
         ? undefined
         : shadowParentOf(selectedBytes, selected);
-  // sqlite_schema is a queryable ordinary table in PRAGMA inventory, but has
-  // no self-row in its stored declaration table. Keep these row-source facts
-  // separate from schema.tables rather than manufacturing a declaration.
   const inputTableBytes =
-    input.table === undefined ? undefined : sqliteNameBytes(db, input.table);
+    input.table === undefined
+      ? undefined
+      : sqliteNameBytes(snapshot, sqliteCatalogSpelling(input.table));
   const inputTableKey =
     inputTableBytes === undefined
       ? undefined
@@ -425,16 +607,14 @@ const readSchema = (
     selectedTable = {
       name: selectedRowSourceName,
       kind: selectedRowSource.type,
-      columns: readColumns(db, selectedRowSourceName, {
+      columns: readColumns(snapshot, selectedRowSourceName, {
         budget: new OutputBudget(),
         encoding,
         selectedColumns: input.columns,
       }),
+      without_rowid: selectedRowSource.wr !== 0n,
+      orderKey: readRowKeyFacts(snapshot, selectedRowSourceName, encoding),
     };
-  // NOCASE folds only ASCII letters, as SQLite does when it resolves the
-  // table named by an index or trigger. Fold only for an ordinary table whose
-  // rows can be selected; a selection refused later keeps the exact filter,
-  // so its failure does not depend on declarations under another spelling.
   const foldDependents =
     selected?.type === "table" && selectedShadowParent === undefined;
   const schema: SqliteDatabase["schema"] = {
@@ -445,15 +625,13 @@ const readSchema = (
     views: [],
     triggers: [],
   };
-  // Raw bytes preserve text without hex expansion; avoid sorter records that
-  // duplicate large names or definitions beyond SQLite's native record limit.
   const declaration = scope === "inventory" ? "" : ", CAST(sql AS BLOB) AS sql";
   const selection =
     scope === "selected_table"
       ? ` WHERE tbl_name = ? COLLATE ${foldDependents ? "NOCASE" : "BINARY"}`
       : "";
-  const statement = db.prepare(
-    `SELECT type, CAST(name AS BLOB) AS name, CAST(tbl_name AS BLOB) AS tbl_name, rootpage${declaration} FROM main.sqlite_schema${selection}`,
+  const statement = snapshot.connection.prepare(
+    `SELECT type, CAST(name AS BLOB) AS name, CAST(tbl_name AS BLOB) AS tbl_name, rootpage${declaration} FROM ${quoteIdentifier(snapshot.schema)}.sqlite_schema${selection}`,
   );
   for (const raw of statement.iterate(
     ...(selectedName === undefined ? [] : [selectedName]),
@@ -474,7 +652,7 @@ const readSchema = (
       const listed = metadata.get(sqliteNameBytesKey(parsed.name));
       if (listed === undefined || listed.type === "view")
         throw new SqliteInspectionFailure(
-          "format",
+          "malformed",
           `SQLite schema/table inventory mismatch: ${value.name}`,
         );
       const possibleShadowParent =
@@ -508,13 +686,21 @@ const readSchema = (
         listed.type !== "virtual" &&
         (scope !== "inventory" || input.table === value.name)
       ) {
-        const columns = readColumns(db, value.name, {
+        const columns = readColumns(snapshot, value.name, {
           budget: scope === "inventory" ? new OutputBudget() : budget,
           encoding,
           selectedColumns: scope === "inventory" ? input.columns : undefined,
         });
         if (input.table === value.name)
-          selectedTable = { name: table.name, kind: table.kind, columns };
+          selectedTable = {
+            name: table.name,
+            kind: table.kind,
+            columns,
+            without_rowid: table.without_rowid,
+            ...(table.kind === "table"
+              ? { orderKey: readRowKeyFacts(snapshot, value.name, encoding) }
+              : {}),
+          };
         if (scope !== "inventory") table.columns = columns;
       }
       if (input.table === value.name && selectedTable === undefined)
@@ -522,16 +708,26 @@ const readSchema = (
           name: table.name,
           kind: table.kind,
           columns: table.columns,
+          without_rowid: table.without_rowid,
+          ...(table.kind === "table"
+            ? { orderKey: readRowKeyFacts(snapshot, value.name, encoding) }
+            : {}),
         };
       schema.tables.push(table);
     } else if (value.type === "index") {
-      const index = {
+      const index: SqliteDatabase["schema"]["indexes"][number] = {
         name: value.name,
-        table: value.tbl_name,
+        table: dependentTable(value.tbl_name, parsed.tbl_name),
         ...(scope === "inventory" ? {} : { sql: value.sql }),
         root_page: value.rootpage,
       };
       budget.retain(index);
+      if (input.include_index_terms === true) {
+        index.terms = readIndexTerms(snapshot, parsed.name, {
+          budget,
+          encoding,
+        });
+      }
       schema.indexes.push(index);
     } else if (value.type === "view") {
       const view = {
@@ -543,7 +739,7 @@ const readSchema = (
     } else {
       const trigger = {
         name: value.name,
-        table: triggerTable(value.tbl_name, parsed.tbl_name),
+        table: dependentTable(value.tbl_name, parsed.tbl_name),
         ...(scope === "inventory" ? {} : { sql: value.sql }),
       };
       budget.retain(trigger);
@@ -553,47 +749,39 @@ const readSchema = (
   return { schema, selectedTable };
 };
 
-/** Byte length of one cell's projected representation, without copying its value. */
 const cellByteLength = (name: string): string => {
   const column = quoteIdentifier(name);
   return `CASE typeof(${column}) WHEN 'text' THEN length(CAST(${column} AS BLOB)) WHEN 'blob' THEN length(${column}) ELSE 0 END`;
 };
 
-/** Ordinary and stored generated columns, read without evaluating an expression; skips undecodable names. */
 const storedColumnNames = (
-  db: DatabaseSync,
+  snapshot: Snapshot,
   table: string,
   encoding: DatabaseEncoding,
 ): string[] => {
   const names: string[] = [];
-  for (const raw of db
+  for (const raw of snapshot.connection
     .prepare(
-      "SELECT CAST(name AS BLOB) AS name FROM temp.pragma_table_xinfo(?, 'main') WHERE hidden IN (0, 3) ORDER BY cid",
+      "SELECT CAST(name AS BLOB) AS name FROM temp.pragma_table_xinfo(?, ?) WHERE hidden IN (0, 3) ORDER BY cid",
     )
-    .iterate(table)) {
+    .iterate(table, snapshot.schema)) {
     const { name } = z.object({ name: z.instanceof(Uint8Array) }).parse(raw);
     try {
       names.push(decodeSchemaText(name, encoding, "column name"));
     } catch (cause: unknown) {
-      // An unrelated malformed name cannot be selected exactly, so it is not recommended.
       if (!(cause instanceof SqliteInspectionFailure)) throw cause;
     }
   }
   return names;
 };
 
-/**
- * SQLite counts every projected expression, including repeated selections,
- * against this connection's result-column capacity and reports exhaustion as a
- * generic SQL error. The engine's own limit distinguishes that capacity refusal
- * from malformed or unreadable data.
- */
 const resultColumnLimitFailure = (
   db: DatabaseSync,
   cause: unknown,
   selectedColumns: number,
 ): SqliteColumnLimitFailure | undefined => {
-  if (sqlitePrimaryResultCode(cause) !== SQLITE_ERROR) return undefined;
+  const code = sqlitePrimaryResultCode(cause);
+  if (code !== SQLITE_ERROR && code !== SQLITE_TOOBIG) return undefined;
   const engineColumnLimit = db.limits.column;
   if (
     !Number.isSafeInteger(engineColumnLimit) ||
@@ -602,37 +790,39 @@ const resultColumnLimitFailure = (
   )
     return undefined;
   return new SqliteColumnLimitFailure(
-    `SQLite cannot return ${String(selectedColumns)} selected result columns; this connection permits at most ${String(engineColumnLimit)}: ${
-      cause instanceof Error ? cause.message : String(cause)
-    }`,
+    `SQLite cannot return ${String(selectedColumns)} selected result columns; this connection permits at most ${String(engineColumnLimit)}: ${errorMessage(
+      cause,
+    )}`,
     selectedColumns,
     engineColumnLimit,
   );
 };
 
-/**
- * Attribute SQL failures to the row source before blaming selected generated
- * expressions. A generic SQL error alone does not establish file corruption.
- * Only columns whose sampled probes succeed are recommended for recovery.
- */
 const rowEvaluationFailure = (
-  db: DatabaseSync,
+  snapshot: Snapshot,
   cause: unknown,
   selection: {
     readonly table: SelectedTableFacts;
     readonly columns: readonly string[];
     readonly source: string;
+    readonly clause: string;
     readonly limit: number;
+    readonly offset: number;
     readonly encoding: DatabaseEncoding;
   },
 ): unknown => {
-  const { table, columns, source, limit, encoding } = selection;
-  const columnLimit = resultColumnLimitFailure(db, cause, columns.length);
+  const { table, columns, source, clause, limit, offset, encoding } = selection;
+  const window = `${source}${clause}`;
+  const columnLimit = resultColumnLimitFailure(
+    snapshot.connection,
+    cause,
+    columns.length,
+  );
   if (columnLimit !== undefined) return columnLimit;
   if (sqlitePrimaryResultCode(cause) !== SQLITE_ERROR) return cause;
   const unavailable = new SqliteInspectionFailure(
     "row-evaluation",
-    `SQLite cannot prepare or evaluate rows of table ${JSON.stringify(table.name)} on REA's read-only connection: ${cause instanceof Error ? cause.message : String(cause)}`,
+    `SQLite cannot prepare or evaluate rows of table ${JSON.stringify(table.name)} on REA's read-only connection: ${errorMessage(cause)}`,
   );
   const generated = new Set(
     table.columns
@@ -641,23 +831,23 @@ const rowEvaluationFailure = (
   );
   if (!columns.some((name) => generated.has(name))) return unavailable;
   try {
-    // A WITHOUT ROWID source may require an unavailable application collation
-    // even for a constant projection. Do not attribute that failure to every
-    // generated column or recommend other columns from the same unreadable source.
-    db.prepare(`SELECT count(*) FROM (SELECT 1 FROM ${source} LIMIT ?)`).get(
-      limit,
-    );
+    snapshot.connection
+      .prepare(
+        `SELECT count(*) FROM (SELECT 1 FROM ${window} LIMIT ? OFFSET ?)`,
+      )
+      .get(limit, offset);
   } catch (failure: unknown) {
     return sqlitePrimaryResultCode(failure) === SQLITE_ERROR
       ? unavailable
       : failure;
   }
-  // The aggregate evaluates exactly the sampled cells, as the length pass does.
   const probe = (name: string): { readonly failure: unknown } | undefined => {
     try {
-      db.prepare(
-        `SELECT count(${cellByteLength(name)}) FROM (SELECT ${quoteIdentifier(name)} FROM ${source} LIMIT ?)`,
-      ).get(limit);
+      snapshot.connection
+        .prepare(
+          `SELECT count(${cellByteLength(name)}) FROM (SELECT ${quoteIdentifier(name)} FROM ${window} LIMIT ? OFFSET ?)`,
+        )
+        .get(limit, offset);
       return undefined;
     } catch (failure: unknown) {
       return { failure };
@@ -679,7 +869,7 @@ const rowEvaluationFailure = (
   const remaining = columns.filter((name) => !failures.has(name));
   const readableStoredColumns = (): string[] => {
     try {
-      return storedColumnNames(db, table.name, encoding).filter(
+      return storedColumnNames(snapshot, table.name, encoding).filter(
         (name) => !failures.has(name) && probe(name) === undefined,
       );
     } catch {
@@ -693,15 +883,118 @@ const rowEvaluationFailure = (
     ]
       .map(
         ([name, failure]) =>
-          `${JSON.stringify(name)}: ${failure instanceof Error ? failure.message : String(failure)}`,
+          `${JSON.stringify(name)}: ${errorMessage(failure)}`,
       )
       .join("; ")}`,
     remaining.length > 0 ? remaining : readableStoredColumns(),
   );
 };
 
+type RowOrder = {
+  readonly order: "rowid" | "primary_key" | "unspecified";
+  readonly clause: string;
+};
+
+const indexTermRow = z.object({
+  seqno: natural,
+  cid: z
+    .bigint()
+    .min(-2n)
+    .max(BigInt(Number.MAX_SAFE_INTEGER))
+    .transform(Number),
+  name: z.instanceof(Uint8Array).nullable(),
+  desc: z.union([z.bigint(), z.number()]),
+  coll: z.instanceof(Uint8Array),
+  key: z.union([z.bigint(), z.number()]),
+});
+
+const readIndexTerms = (
+  snapshot: Snapshot,
+  indexName: Uint8Array,
+  context: {
+    readonly budget: OutputBudget;
+    readonly encoding: DatabaseEncoding;
+  },
+): NonNullable<SqliteDatabase["schema"]["indexes"][number]["terms"]> => {
+  const { budget, encoding } = context;
+  const terms: NonNullable<
+    SqliteDatabase["schema"]["indexes"][number]["terms"]
+  > = [];
+  for (const raw of snapshot.connection
+    .prepare(
+      'SELECT seqno, cid, CAST(name AS BLOB) AS name, "desc", CAST(coll AS BLOB) AS coll, "key" FROM temp.pragma_index_xinfo(CAST(? AS BLOB), ?) ORDER BY seqno',
+    )
+    .iterate(indexName, snapshot.schema)) {
+    const value = indexTermRow.parse(raw);
+    const term = {
+      seqno: value.seqno,
+      cid: value.cid,
+      name:
+        value.name === null
+          ? null
+          : decodeSchemaText(value.name, encoding, "index column"),
+      desc: value.desc === 1n || value.desc === 1,
+      collation: decodeSchemaText(value.coll, encoding, "collation"),
+      key: value.key === 1n || value.key === 1,
+    };
+    budget.retain(term);
+    terms.push(term);
+  }
+  return terms;
+};
+
+const indexKeyRow = z.object({
+  name: z.instanceof(Uint8Array),
+  desc: z.union([z.bigint(), z.number()]),
+  coll: z.instanceof(Uint8Array),
+});
+
+const readRowOrder = (
+  snapshot: Snapshot,
+  table: SelectedTableFacts,
+  encoding: DatabaseEncoding,
+): RowOrder => {
+  const facts = table.orderKey;
+  if (facts === undefined) return { order: "unspecified", clause: "" };
+  if (!table.without_rowid) {
+    const alias = facts.rowidAlias;
+    return alias === undefined
+      ? { order: "unspecified", clause: "" }
+      : { order: "rowid", clause: ` ORDER BY ${quoteIdentifier(alias)}` };
+  }
+  if (facts.primaryKeyColumns.length === 0)
+    return { order: "unspecified", clause: "" };
+  const primaryKey = readPrimaryKeyIndexName(snapshot, table.name);
+  if (primaryKey === undefined) return { order: "unspecified", clause: "" };
+  const missingColumns = new Set(facts.primaryKeyColumns);
+  const terms: string[] = [];
+  for (const raw of snapshot.connection
+    .prepare(
+      'SELECT CAST(name AS BLOB) AS name, "desc", CAST(coll AS BLOB) AS coll FROM temp.pragma_index_xinfo(CAST(? AS BLOB), ?) WHERE key = 1 ORDER BY seqno',
+    )
+    .iterate(primaryKey, snapshot.schema) as Iterable<unknown>) {
+    const { name, desc, coll } = indexKeyRow.parse(raw);
+    const column = decodeSchemaText(name, encoding, "index column");
+    const detail = {
+      desc: desc === 1n || desc === 1,
+      coll: decodeSchemaText(coll, encoding, "collation"),
+    };
+    missingColumns.delete(column);
+    terms.push(
+      `${quoteIdentifier(column)} COLLATE ${quoteIdentifier(detail.coll)}${detail.desc ? " DESC" : ""}`,
+    );
+  }
+  if (missingColumns.size > 0) return { order: "unspecified", clause: "" };
+  return { order: "primary_key", clause: ` ORDER BY ${terms.join(", ")}` };
+};
+
+const cellProjection = (name: string): string => {
+  const column = quoteIdentifier(name);
+  return `CASE typeof(${column}) WHEN 'text' THEN rea_cell_bytes(${String(TEXT_CELL)}, CAST(${column} AS BLOB)) WHEN 'blob' THEN rea_cell_bytes(${String(BLOB_CELL)}, ${column}) ELSE ${column} END`;
+};
+
 const readRows = (
-  db: DatabaseSync,
+  snapshot: Snapshot,
   input: InspectSqliteDatabaseInput,
   table: SelectedTableFacts | undefined,
   context: {
@@ -723,6 +1016,7 @@ const readRows = (
       `Rows from ${table.kind} table ${input.table} are outside the ordinary-table inspection profile.`,
     );
   const limit = input.row_limit ?? SQLITE_ROW_LIMIT_DEFAULT;
+  const offset = input.row_offset ?? 0;
   const visibleColumns = table.columns
     .filter((column) => column.hidden !== 1)
     .map((column) => column.name);
@@ -734,13 +1028,15 @@ const readRows = (
         "column-selection",
         `Selected column does not exist with that exact name in table ${input.table}: ${name}`,
       );
-  const projection = columns
-    .map((name) => {
-      const column = quoteIdentifier(name);
-      return `CASE typeof(${column}) WHEN 'text' THEN 't' || hex(CAST(${column} AS BLOB)) WHEN 'blob' THEN 'b' || hex(${column}) ELSE ${column} END`;
-    })
-    .join(", ");
-  const source = `main.${quoteIdentifier(input.table)} NOT INDEXED`;
+  const projection = columns.map(cellProjection).join(", ");
+  const source = `${quoteIdentifier(snapshot.schema)}.${quoteIdentifier(input.table)} NOT INDEXED`;
+  const { order, clause } = readRowOrder(snapshot, table, encoding);
+  if (offset > 0 && order === "unspecified")
+    throw new SqliteInspectionFailure(
+      "row-offset",
+      `row_offset requires a stated row order, but no usable row order was established for table ${input.table}. Use row_offset 0 for the first sample.`,
+    );
+  const window = `${source}${clause} LIMIT ? OFFSET ?`;
   const rows: NonNullable<SqliteDatabase["rows"]> = {
     table: input.table,
     columns,
@@ -748,58 +1044,129 @@ const readRows = (
     row_limit: limit,
     returned_rows: 0,
     truncated: false,
-    order: "unspecified",
+    order,
+    row_offset: offset,
+    next_row_offset: null,
   };
-  // Keep query-source, expression, capacity and malformed-data failures distinct.
   try {
-    const lengths = db.prepare(
-      `SELECT ${columns.map(cellByteLength).join(", ")} FROM ${source} LIMIT ?`,
+    const lengths = snapshot.connection.prepare(
+      `SELECT ${columns.map(cellByteLength).join(", ")} FROM ${window}`,
     );
     lengths.setReturnArrays(true);
-    for (const raw of lengths.iterate(limit))
-      budget.beforeProjection(cellByteLengths.parse(raw));
-    const statement = db.prepare(`SELECT ${projection} FROM ${source} LIMIT ?`);
+    for (const raw of lengths.iterate(limit, offset))
+      budget.beforeProjection(parseCellByteLengthsFast(raw));
+    registerCellBytes(snapshot.connection);
+    const statement = snapshot.connection.prepare(
+      `SELECT ${projection} FROM ${window}`,
+    );
     statement.setReturnArrays(true);
-    for (const raw of statement.iterate(limit)) {
-      const rawRow = arrayRow.parse(raw);
-      // Hex expansion already belongs to the retained-output budget, before decoding/copying cells.
-      budget.beforeDecode(rawRow);
+    for (const raw of statement.iterate(limit, offset)) {
+      const rawRow = parseArrayRowFast(raw);
+      const payloadBytes = budget.beforeDecode(rawRow);
       const values = rawRow.map((value) => cell(value, encoding));
-      budget.retain(values);
+      budget.retainRow(values, payloadBytes);
       rows.values.push(values);
     }
     rows.truncated =
-      db.prepare(`SELECT 1 FROM ${source} LIMIT 1 OFFSET ?`).get(limit) !==
-      undefined;
+      rows.values.length === limit &&
+      snapshot.connection
+        .prepare(`SELECT 1 FROM ${source}${clause} LIMIT 1 OFFSET ?`)
+        .get(offset + rows.values.length) !== undefined;
   } catch (cause: unknown) {
-    throw rowEvaluationFailure(db, cause, {
+    throw rowEvaluationFailure(snapshot, cause, {
       table,
       columns,
       source,
+      clause,
       limit,
+      offset,
       encoding,
     });
   }
   rows.returned_rows = rows.values.length;
+  rows.next_row_offset =
+    rows.truncated && order !== "unspecified"
+      ? offset + rows.returned_rows
+      : null;
   return rows;
 };
 
-/** Query only a provider-owned snapshot; no caller SQL, extensions, views or virtual rows. */
+const FOREIGN_SCHEMA_REFERENCE =
+  /^malformed database schema \(.*\) - (?:view|trigger) .* cannot reference objects in database (?<schema>.+)$/su;
+
+interface ForeignSchemaReference {
+  readonly cause: unknown;
+  readonly message: string;
+  readonly schema: string;
+}
+
+const foreignSchemaReference = (
+  cause: unknown,
+): ForeignSchemaReference | undefined => {
+  if (sqlitePrimaryResultCode(cause) !== SQLITE_CORRUPT) return undefined;
+  const message = errorMessage(cause);
+  const schema = FOREIGN_SCHEMA_REFERENCE.exec(message)?.groups?.schema;
+  return schema === undefined ? undefined : { cause, message, schema };
+};
+
+const SNAPSHOT_OPEN_OPTIONS = {
+  readOnly: true,
+  allowExtension: false,
+  readBigInts: true,
+  enableDoubleQuotedStringLiterals: false,
+  timeout: 0,
+  limits: {
+    length: SQLITE_DATABASE_LIMITS.outputBytes,
+    sqlLength: SQLITE_DATABASE_LIMITS.outputBytes,
+  },
+} as const;
+
+const attachSnapshot = (
+  db: DatabaseSync,
+  path: string,
+  reference: ForeignSchemaReference,
+): void => {
+  const attach = db.prepare("ATTACH ? AS ?");
+  for (const encoding of encodingSchema.options) {
+    db.exec(`PRAGMA encoding='${encoding}'`);
+    try {
+      attach.run(path, reference.schema);
+      return;
+    } catch (cause: unknown) {
+      if (sqlitePrimaryResultCode(cause) !== SQLITE_ERROR) throw cause;
+      if (
+        errorMessage(cause) !==
+        "attached databases must use the same text encoding as main database"
+      )
+        throw reference.cause;
+    }
+  }
+  throw reference.cause;
+};
+
 export const inspectSqliteDatabaseSnapshot = (
   snapshotPath: string,
   input: InspectSqliteDatabaseInput,
 ): Inspection => {
-  const db = new DatabaseSync(snapshotPath, {
-    readOnly: true,
-    allowExtension: false,
-    readBigInts: true,
-    enableDoubleQuotedStringLiterals: false,
-    timeout: 0,
-    limits: {
-      length: SQLITE_DATABASE_LIMITS.outputBytes,
-      sqlLength: SQLITE_DATABASE_LIMITS.outputBytes,
-    },
-  });
+  if (statSync(snapshotPath).size === 1) throw new SqliteNotADatabaseFailure();
+  try {
+    return inspectSnapshot(snapshotPath, input);
+  } catch (cause: unknown) {
+    const reference = foreignSchemaReference(cause);
+    if (reference === undefined) throw cause;
+    return inspectSnapshot(snapshotPath, input, reference);
+  }
+};
+
+const inspectSnapshot = (
+  snapshotPath: string,
+  input: InspectSqliteDatabaseInput,
+  foreignReference?: ForeignSchemaReference,
+): Inspection => {
+  const db = new DatabaseSync(
+    foreignReference === undefined ? snapshotPath : ":memory:",
+    SNAPSHOT_OPEN_OPTIONS,
+  );
   try {
     const limits: unknown = db.limits;
     const supported = z
@@ -811,11 +1178,18 @@ export const inspectSqliteDatabaseSnapshot = (
     if (!supported.success)
       throw new SqliteInspectionFailure(
         "unavailable",
-        "SQLite inspection requires the native DatabaseSync.limits API to bound untrusted values and SQL. Use Node.js 24.15 or newer in the supported 24.x line, or a compatible Node.js 26+ runtime.",
+        "SQLite inspection requires the native DatabaseSync.limits API to bound untrusted values and SQL. Run REA on a supported Node.js 24.x or 26.x runtime.",
       );
     db.exec(
-      "PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; PRAGMA mmap_size=0; PRAGMA cell_size_check=ON; BEGIN;",
+      "PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; PRAGMA mmap_size=0; PRAGMA cell_size_check=ON;",
     );
+    if (foreignReference !== undefined)
+      attachSnapshot(db, snapshotPath, foreignReference);
+    db.exec("BEGIN;");
+    const snapshot: Snapshot = {
+      connection: db,
+      schema: foreignReference?.schema ?? "main",
+    };
     const version = z
       .object({ version: z.string() })
       .parse(db.prepare("SELECT sqlite_version() AS version").get()).version;
@@ -827,11 +1201,15 @@ export const inspectSqliteDatabaseSnapshot = (
       "The source database and WAL are never opened by SQLite or modified. A private copy may acquire its own WAL-index sidecar and is removed after inspection.",
       "SQLite reports current schema and selected committed rows from its valid database/WAL state. Deleted records, uncommitted or invalid WAL tails, encrypted databases, forensic recovery, and full integrity verification are outside this profile.",
       "Stored CREATE statements preserve index/view/trigger definitions. Views, triggers, and virtual/shadow table rows are not executed; virtual-table column expansion is unsupported.",
-      "Selected rows have unspecified order and are a bounded sample. Text display may replace invalid sequences; bytes_hex and encoding preserve SQLite's text byte representation, not original on-disk page offsets.",
-      "Resource boundaries: at most two concurrent inspections per provider; combined input 256 MiB per inspection, complete worker JSON 16 MiB, native SQLite value/record and SQL statement lengths 16 MiB, owned-worker JavaScript heap 256 MiB. The parent applies a separate supervised worker deadline, reported in worker_timeout_ms. These are distinct from total resident memory; an overall native SQLite heap cap is not claimed. Failures return no partial success.",
+      "Selected rows are a bounded sample; rows.order names the order they were read in, and rows.next_row_offset is null either when the window reaches the end or when rows.order is unspecified, so a truncated sample with no stated order cannot be paged further. Text display may replace invalid sequences; bytes_hex and encoding preserve SQLite's text byte representation, not original on-disk page offsets.",
+      `Resource boundaries: at most two concurrent inspections per provider; combined input ${String(input.producer_limits?.input_bytes ?? DEFAULT_SQLITE_INPUT_BYTES)} bytes per inspection (producer_limits.input_bytes), complete worker JSON 16 MiB, native SQLite value/record and SQL statement lengths 16 MiB, owned-worker JavaScript heap ${String(SQLITE_DATABASE_LIMITS.workerHeapMiB)} MiB. The parent applies a separate supervised worker deadline, reported in worker_timeout_ms. These are distinct from total resident memory; an overall native SQLite heap cap is not claimed. Failures return no partial success.`,
     ];
+    if (foreignReference !== undefined)
+      limitations.push(
+        `SQLite could only load this database after REA attached its private copy under the schema name from the following diagnostic. ${foreignReference.message}`,
+      );
     const budget = new OutputBudget();
-    const { schema, selectedTable } = readSchema(db, input, {
+    const { schema, selectedTable } = readSchema(snapshot, input, {
       budget,
       limitations,
       encoding,
@@ -840,7 +1218,7 @@ export const inspectSqliteDatabaseSnapshot = (
       engine: { name: "SQLite", version },
       database_encoding: encoding,
       schema,
-      rows: readRows(db, input, selectedTable, { encoding, budget }),
+      rows: readRows(snapshot, input, selectedTable, { encoding, budget }),
       limitations,
     };
   } finally {

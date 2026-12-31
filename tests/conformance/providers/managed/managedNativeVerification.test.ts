@@ -1,8 +1,15 @@
-import { readManagedPeLayout } from "../../../../src/dotnet/ManagedPeReader.js";
+import {
+  fileIdentity,
+  fileSubjectTarget,
+  fileSubjectArchitecture,
+} from "../../../fixtures/evidenceSubject.js";
+import { unknownTarget } from "../../../../src/domain/targetIdentity.js";
+import { readManagedPeLayout } from "../../../../src/domain/managed/managedPeReader.js";
+import { machoRuntimeSymbolName } from "../../../../src/domain/native/machoSymbolName.js";
 import {
   metadataRowOffset,
   readManagedMetadataLayout,
-} from "../../../../src/dotnet/ManagedMetadataLayout.js";
+} from "../../../../src/domain/managed/managedMetadataLayout.js";
 import { describe, expect, it } from "vitest";
 import {
   buildManagedPeFixture,
@@ -14,8 +21,8 @@ import { executeManagedNativeBoundaries } from "../../../../src/application/mana
 import { MANAGED_NATIVE_VERIFICATION_EXAMPLE } from "../../../../src/contracts/managed/managedWorkflowExamples.js";
 import { createEvidence } from "../../../../src/domain/evidence.js";
 import {
-  managedNativeVerificationInputSchema,
   managedNativeVerificationResultSchema,
+  pinvokeVerificationSchema,
 } from "../../../../src/domain/managed/managedNativeVerificationSchemas.js";
 import { managedNativeBoundaryInspectionSchema } from "../../../../src/domain/managed/managedArtifact.js";
 import { inspectMachoSchema } from "../../../../src/domain/native/nativeInspection.js";
@@ -33,10 +40,7 @@ const readFixtureSource = (input: unknown) => {
   return source.value;
 };
 
-const exampleInput = () =>
-  managedNativeVerificationInputSchema.parse(
-    MANAGED_NATIVE_VERIFICATION_EXAMPLE,
-  );
+const exampleInput = () => structuredClone(MANAGED_NATIVE_VERIFICATION_EXAMPLE);
 
 const nativeEvidenceWithExports = (
   names: readonly string[],
@@ -45,19 +49,14 @@ const nativeEvidenceWithExports = (
 ) => {
   const input = exampleInput();
   const native = input.native_observations[0];
-  if (native === undefined || native.subject === null)
-    throw new Error("missing native example");
+  if (native === undefined) throw new Error("missing native example");
   const macho = inspectMachoSchema.parse(native.normalized_result);
   return createEvidence(
     subjectless
-      ? undefined
+      ? unknownTarget("not-observed")
       : {
-          path: path ?? native.subject.local_path,
-          sha256: native.subject.digest.sha256,
-          format: native.subject.format,
-          ...(native.subject.architecture === null
-            ? {}
-            : { architecture: native.subject.architecture }),
+          ...fileSubjectTarget(native.subject),
+          ...(path === undefined ? {} : { path }),
         },
     native.provider,
     {
@@ -69,6 +68,7 @@ const nativeEvidenceWithExports = (
           ...macho.exports,
           items: names.map((name, index) => ({
             name,
+            runtime_name: machoRuntimeSymbolName(name),
             address: `0x${(0x1000 + index).toString(16)}`,
             weak: false,
             reexport: false,
@@ -93,6 +93,7 @@ const nativeFunctionEvidence = (
   format: "elf" | "mach-o" | "pe" | "file",
   name = "open_native",
   sha256 = "8".repeat(64),
+  displayName?: string,
 ) => {
   const native = exampleInput().native_observations[0];
   if (native === undefined) throw new Error("missing native provider");
@@ -124,12 +125,21 @@ const nativeFunctionEvidence = (
     native_value_flow: null,
     limitations: [],
   });
-  return createEvidence({ path: modulePath, sha256, format }, native.provider, {
-    operation: "analyze_function",
-    parameters: {},
-    result: dossier,
-    rawResult: null,
-  });
+  return createEvidence(
+    {
+      path: modulePath,
+      sha256,
+      format,
+      ...(displayName === undefined ? {} : { name: displayName }),
+    },
+    native.provider,
+    {
+      operation: "analyze_function",
+      parameters: {},
+      result: dossier,
+      rawResult: null,
+    },
+  );
 };
 
 const inputWithImportScope = (scope: string | null) => {
@@ -140,19 +150,49 @@ const inputWithImportScope = (scope: string | null) => {
   );
   return {
     ...input,
-    managed_boundaries: createEvidence(undefined, managed.provider, {
-      operation: managed.operation,
-      parameters: managed.parameters,
-      result: {
-        ...normalized,
-        pinvoke_imports: normalized.pinvoke_imports.map((item) => ({
-          ...item,
-          import_scope_name: scope,
-        })),
+    managed_boundaries: createEvidence(
+      unknownTarget("not-observed"),
+      managed.provider,
+      {
+        operation: managed.operation,
+        parameters: managed.parameters,
+        result: {
+          ...normalized,
+          pinvoke_imports: normalized.pinvoke_imports.map((item) => ({
+            ...item,
+            import_scope_name: scope,
+          })),
+        },
+        rawResult: null,
       },
-      rawResult: null,
-    }),
+    ),
   };
+};
+
+const verifyScope = (
+  scope: string | null,
+  ...observations: ReturnType<typeof createEvidence>[]
+) =>
+  verifyManagedNativeVerificationSource(
+    readFixtureSource({
+      ...inputWithImportScope(scope),
+      native_observations: observations,
+    }),
+  );
+
+const inspectedPe = (bytes: Buffer) => {
+  const target = managedPeFixtureTarget(bytes);
+  const inspection = inspectManagedNativeBoundariesBytes(bytes, target);
+  const managed = createEvidence(
+    target,
+    exampleInput().managed_boundaries.provider,
+    {
+      operation: "inspect_managed_native_boundaries",
+      parameters: {},
+      result: inspection,
+    },
+  );
+  return { inspection, managed };
 };
 
 it("separates CLR runtime-provided methods from unresolved file-backed native bodies", () => {
@@ -165,17 +205,10 @@ it("separates CLR runtime-provided methods from unresolved file-backed native bo
     pe.cli.metadata.size,
   );
   bytes.writeUInt16LE(3, metadataRowOffset(layout, 6, 1) + 4);
-  const target = managedPeFixtureTarget(bytes);
-  const inspection = inspectManagedNativeBoundariesBytes(bytes, target);
+  const { inspection, managed } = inspectedPe(bytes);
   expect(inspection.native_implementations[0]?.boundary_kind).toBe(
     "runtime-provided",
   );
-  const original = exampleInput().managed_boundaries;
-  const managed = createEvidence(target, original.provider, {
-    operation: "inspect_managed_native_boundaries",
-    parameters: {},
-    result: inspection,
-  });
   const result = verifyManagedNativeVerificationSource(
     readFixtureSource({
       managed_boundaries: managed,
@@ -234,14 +267,7 @@ it.each([
         moduleName: "nativehelper.dll",
       },
     });
-    const target = managedPeFixtureTarget(bytes);
-    const inspection = inspectManagedNativeBoundariesBytes(bytes, target);
-    const original = exampleInput().managed_boundaries;
-    const managed = createEvidence(target, original.provider, {
-      operation: "inspect_managed_native_boundaries",
-      parameters: {},
-      result: inspection,
-    });
+    const { inspection, managed } = inspectedPe(bytes);
     const result = verifyManagedNativeVerificationSource(
       readFixtureSource({
         managed_boundaries: managed,
@@ -273,17 +299,7 @@ it("keeps Windows name candidates tied to their native Evidence format", () => {
       moduleName: "nativehelper.dll",
     },
   });
-  const target = managedPeFixtureTarget(bytes);
-  const inspection = inspectManagedNativeBoundariesBytes(bytes, target);
-  const managed = createEvidence(
-    target,
-    exampleInput().managed_boundaries.provider,
-    {
-      operation: "inspect_managed_native_boundaries",
-      parameters: {},
-      result: inspection,
-    },
-  );
+  const { inspection, managed } = inspectedPe(bytes);
   const elf = nativeFunctionEvidence(
     "/fixtures/nativehelper.dll",
     "elf",
@@ -417,16 +433,13 @@ it("treats a Mach-O ABI-prefixed export as an exact declared import", () => {
 it("reports module mismatch as a contradiction within supplied Evidence", () => {
   const input = exampleInput();
   const native = input.native_observations[0];
-  if (native === undefined || native.subject === null)
-    throw new Error("missing native example");
+  if (native === undefined) throw new Error("missing native example");
   const mismatched = createEvidence(
     {
       path: "/examples/other.dll",
-      sha256: native.subject.digest.sha256,
+      sha256: fileIdentity(native.subject).sha256,
       format: "pe",
-      ...(native.subject.architecture === null
-        ? {}
-        : { architecture: native.subject.architecture }),
+      ...fileSubjectArchitecture(native.subject),
     },
     native.provider,
     {
@@ -460,42 +473,213 @@ it("reports module mismatch as a contradiction within supplied Evidence", () => 
   });
 });
 
-it("matches ELF module names case-sensitively and leaves unknown platform equivalence unresolved", () => {
-  const linuxInput = inputWithImportScope("caseprobe");
-  const elfExact = verifyManagedNativeVerificationSource(
-    readFixtureSource({
-      ...linuxInput,
-      native_observations: [
-        nativeFunctionEvidence("/examples/libcaseprobe.so", "elf"),
-      ],
-    }),
-  );
-  expect(elfExact.pinvoke_imports[0]).toMatchObject({
-    status: "verified",
-    basis: "exact-function-name",
-    matched_native: { module_path: "/examples/libcaseprobe.so" },
-  });
+it.each([
+  [
+    "a lib prefix and .so suffix",
+    "caseprobe",
+    "/examples/libcaseprobe.so",
+    "elf",
+    "verified",
+  ],
+  [
+    "a different ELF letter case",
+    "caseprobe",
+    "/examples/libCaseProbe.so",
+    "elf",
+    "contradicted",
+  ],
+  [
+    "a versioned ELF soname",
+    "nativedep.so.6",
+    "/examples/libnativedep.so.6",
+    "elf",
+    "verified",
+  ],
+  [
+    "a matching relative folder",
+    "relative/nativedep.so.6",
+    "/examples/relative/nativedep.so.6",
+    "elf",
+    "verified",
+  ],
+  [
+    "a relative path that matches only by file name",
+    "relative/nativedep.so.6",
+    "/examples/other/nativedep.so.6",
+    "elf",
+    "unresolved",
+  ],
+  [
+    "a literal POSIX backslash",
+    "/examples/native\\helper.so",
+    "/examples/native\\helper.so",
+    "elf",
+    "verified",
+  ],
+  [
+    "a POSIX slash in place of a backslash",
+    "/examples/native\\helper.so",
+    "/examples/native/helper.so",
+    "elf",
+    "contradicted",
+  ],
+  [
+    "a trailing POSIX backslash",
+    "nativehelper\\",
+    "/examples/nativehelper\\",
+    "elf",
+    "verified",
+  ],
+  [
+    "a repeated Unix suffix",
+    "nativehelper.dylib",
+    "/examples/nativehelper.dylib.dylib",
+    "mach-o",
+    "verified",
+  ],
+  [
+    "the same DLL name",
+    "nativehelper.dll",
+    "/examples/nativehelper.dll",
+    "pe",
+    "verified",
+  ],
+  [
+    "an executable suffix",
+    "nativehelper.dll",
+    "/examples/nativehelper.exe",
+    "pe",
+    "contradicted",
+  ],
+  [
+    "an addon suffix",
+    "nativehelper.dll",
+    "/examples/nativehelper.node",
+    "pe",
+    "contradicted",
+  ],
+  [
+    "an implied DLL suffix",
+    "nativehelper",
+    "/examples/nativehelper.dll",
+    "pe",
+    "verified",
+  ],
+  [
+    "a trailing period",
+    "nativehelper.",
+    "/examples/nativehelper.",
+    "pe",
+    "verified",
+  ],
+  [
+    "a DLL suffix after a trailing period",
+    "nativehelper.",
+    "/examples/nativehelper.dll",
+    "pe",
+    "contradicted",
+  ],
+  [
+    "the same Windows path",
+    "C:\\examples\\nativehelper.dll",
+    "C:\\examples\\nativehelper.dll",
+    "pe",
+    "verified",
+  ],
+  [
+    "a second DLL suffix",
+    "nativehelper.dll",
+    "/examples/nativehelper.dll.dll",
+    "pe",
+    "contradicted",
+  ],
+  [
+    "a DLL suffix added to a trailing period",
+    "nativehelper.",
+    "/examples/nativehelper..dll",
+    "pe",
+    "contradicted",
+  ],
+  [
+    "a Windows folder in another letter case",
+    "C:\\examples\\nativehelper.dll",
+    "c:\\Examples\\nativehelper.dll",
+    "pe",
+    "verified",
+  ],
+  ["a DLL of unknown format", "foo", "/examples/foo.dll", "file", "unresolved"],
+  [
+    "a different Windows folder",
+    "C:\\examples\\nativehelper.dll",
+    "C:\\other\\nativehelper.dll",
+    "pe",
+    "contradicted",
+  ],
+  ["a lib alias", "foo", "/examples/libfoo.dylib", "exports", "verified"],
+  [
+    "a letter case difference in a dylib name",
+    "foo",
+    "/examples/libFoo.dylib",
+    "exports",
+    "unresolved",
+  ],
+  [
+    "a name that only starts with lib",
+    "library",
+    "/examples/rary.dylib",
+    "exports",
+    "contradicted",
+  ],
+  [
+    "a suffix-only scope and a bare lib dylib",
+    ".dll",
+    "/examples/lib.dylib",
+    "exports",
+    "contradicted",
+  ],
+  [
+    "a suffix-only scope and a bare lib so",
+    ".dll",
+    "/examples/lib.so",
+    "exports",
+    "contradicted",
+  ],
+  [
+    "a suffix-only scope and a named DLL",
+    ".dll",
+    "/examples/foo.dll",
+    "exports",
+    "contradicted",
+  ],
+] as const)(
+  "compares module identity for %s",
+  (_rule, scope, path, source, status) => {
+    const native =
+      source === "exports"
+        ? nativeEvidenceWithExports(["open_native"], path)
+        : nativeFunctionEvidence(path, source);
+    const match = {
+      status,
+      basis: {
+        verified:
+          source === "exports" ? "exact-export-name" : "exact-function-name",
+        contradicted: "module-mismatch",
+        unresolved: "module-identity-unknown",
+      }[status],
+      matched_native: { module_path: path },
+      candidates: [{ name: "open_native", module_path: path }],
+    };
+    expect(verifyScope(scope, native).pinvoke_imports[0]).toMatchObject(match);
+  },
+);
 
-  const elfCaseMismatch = verifyManagedNativeVerificationSource(
-    readFixtureSource({
-      ...linuxInput,
-      native_observations: [
-        nativeFunctionEvidence("/examples/libCaseProbe.so", "elf"),
-      ],
-    }),
-  );
-  expect(elfCaseMismatch.pinvoke_imports[0]).toMatchObject({
-    status: "contradicted",
-    basis: "module-mismatch",
-    matched_native: { module_path: "/examples/libCaseProbe.so" },
-  });
+it("reports a module mismatch as an unknown confidence through the workflow", () => {
   const workflow = executeManagedNativeBoundaries({
-    ...linuxInput,
+    ...inputWithImportScope("caseprobe"),
     native_observations: [
       nativeFunctionEvidence("/examples/libCaseProbe.so", "elf"),
     ],
   });
-  expect(workflow.ok).toBe(true);
   if (!workflow.ok) throw workflow.error;
   expect(workflow.value.evidence.normalized_result).toMatchObject({
     summary: { contradicted: 1, verified: 0 },
@@ -506,94 +690,13 @@ it("matches ELF module names case-sensitively and leaves unknown platform equiva
       }),
     ],
   });
-
-  const uncertainPlatform = verifyManagedNativeVerificationSource(
-    readFixtureSource({
-      ...inputWithImportScope("foo"),
-      native_observations: [
-        nativeEvidenceWithExports(["open_native"], "/examples/libFoo.dylib"),
-      ],
-    }),
-  );
-  expect(uncertainPlatform.pinvoke_imports[0]).toMatchObject({
-    status: "unresolved",
-    basis: "module-identity-unknown",
-    matched_native: { module_path: "/examples/libFoo.dylib" },
-  });
 });
 
-it("keeps literal module names distinct and accepts the shared-library lib alias", () => {
-  const literalName = verifyManagedNativeVerificationSource(
-    readFixtureSource({
-      ...inputWithImportScope("library"),
-      native_observations: [
-        nativeEvidenceWithExports(["open_native"], "/examples/rary.dylib"),
-      ],
-    }),
-  );
-  expect(literalName.pinvoke_imports[0]).toMatchObject({
-    status: "contradicted",
-    basis: "module-mismatch",
-    matched_native: { module_path: "/examples/rary.dylib" },
-  });
-
-  const sharedLibraryAlias = verifyManagedNativeVerificationSource(
-    readFixtureSource({
-      ...inputWithImportScope("foo"),
-      native_observations: [
-        nativeEvidenceWithExports(["open_native"], "/examples/libfoo.dylib"),
-      ],
-    }),
-  );
-  expect(sharedLibraryAlias.pinvoke_imports[0]).toMatchObject({
-    status: "verified",
-    basis: "exact-export-name",
-    matched_native: { module_path: "/examples/libfoo.dylib" },
-  });
-});
-
-it("keeps explicit PE module suffixes distinct and permits the Windows DLL variation", () => {
-  const verify = (scope: string, modulePath: string) =>
-    verifyManagedNativeVerificationSource(
-      readFixtureSource({
-        ...inputWithImportScope(scope),
-        native_observations: [nativeFunctionEvidence(modulePath, "pe")],
-      }),
-    ).pinvoke_imports[0];
-
-  expect(
-    verify("nativehelper.dll", "/examples/nativehelper.dll"),
-  ).toMatchObject({
-    status: "verified",
-    basis: "exact-function-name",
-  });
-  for (const suffix of ["exe", "node"]) {
-    expect(
-      verify("nativehelper.dll", `/examples/nativehelper.${suffix}`),
-    ).toMatchObject({
-      status: "contradicted",
-      basis: "module-mismatch",
-    });
-  }
-  expect(verify("nativehelper", "/examples/nativehelper.dll")).toMatchObject({
-    status: "verified",
-    basis: "exact-function-name",
-  });
-  expect(
-    verify("C:\\examples\\nativehelper.dll", "C:\\examples\\nativehelper.dll"),
-  ).toMatchObject({ status: "verified" });
-  expect(
-    verify("C:\\examples\\nativehelper.dll", "C:\\other\\nativehelper.dll"),
-  ).toMatchObject({ status: "contradicted", basis: "module-mismatch" });
-});
-
-it("keeps empty identities unknown and compares suffix-only identities as data", () => {
+it("keeps empty and missing module identities unknown", () => {
   for (const scope of [null, "", "   "]) {
-    const result = verifyManagedNativeVerificationSource(
-      readFixtureSource({
-        ...inputWithImportScope(scope),
-        native_observations: [nativeEvidenceWithExports(["open_native"])],
-      }),
+    const result = verifyScope(
+      scope,
+      nativeEvidenceWithExports(["open_native"]),
     );
     expect(result.pinvoke_imports[0]).toMatchObject({
       status: "unresolved",
@@ -601,36 +704,16 @@ it("keeps empty identities unknown and compares suffix-only identities as data",
       matched_native: { name: "open_native" },
       candidates: [{ name: "open_native" }],
     });
-    expect(result.pinvoke_imports[0]?.limitations).toContain(
-      "A native name candidate exists, but a required module identity is unavailable; module correspondence is unknown.",
+    expect(result.pinvoke_imports[0]?.limitations).toContainEqual(
+      expect.stringMatching(
+        /module identity.*unavailable.*correspondence.*unknown/iu,
+      ),
     );
   }
 
-  for (const path of [
-    "/examples/lib.dylib",
-    "/examples/lib.so",
-    "/examples/foo.dll",
-  ]) {
-    const extensionOnly = verifyManagedNativeVerificationSource(
-      readFixtureSource({
-        ...inputWithImportScope(".dll"),
-        native_observations: [nativeEvidenceWithExports(["open_native"], path)],
-      }),
-    );
-    expect(extensionOnly.pinvoke_imports[0]).toMatchObject({
-      status: "contradicted",
-      basis: "module-mismatch",
-      candidates: [{ name: "open_native", module_path: path }],
-    });
-  }
-
-  const subjectless = verifyManagedNativeVerificationSource(
-    readFixtureSource({
-      ...inputWithImportScope("nativehelper.dll"),
-      native_observations: [
-        nativeEvidenceWithExports(["open_native"], undefined, true),
-      ],
-    }),
+  const subjectless = verifyScope(
+    "nativehelper.dll",
+    nativeEvidenceWithExports(["open_native"], undefined, true),
   );
   expect(subjectless.pinvoke_imports[0]).toMatchObject({
     status: "unresolved",
@@ -650,19 +733,23 @@ it("retains a decorated module match when another decorated candidate has unknow
   const normalized = managedNativeBoundaryInspectionSchema.parse(
     parent.normalized_result,
   );
-  const managed = createEvidence(undefined, parent.provider, {
-    operation: parent.operation,
-    parameters: parent.parameters,
-    result: {
-      ...normalized,
-      pinvoke_imports: normalized.pinvoke_imports.map((item) => ({
-        ...item,
-        char_set: "unicode",
-        no_mangle: false,
-      })),
+  const managed = createEvidence(
+    unknownTarget("not-observed"),
+    parent.provider,
+    {
+      operation: parent.operation,
+      parameters: parent.parameters,
+      result: {
+        ...normalized,
+        pinvoke_imports: normalized.pinvoke_imports.map((item) => ({
+          ...item,
+          char_set: "unicode",
+          no_mangle: false,
+        })),
+      },
+      rawResult: null,
     },
-    rawResult: null,
-  });
+  );
   const known = nativeFunctionEvidence(
     "/examples/nativehelper.dll",
     "pe",
@@ -670,7 +757,7 @@ it("retains a decorated module match when another decorated candidate has unknow
   );
   const subjectless = (name: string) => {
     const source = nativeFunctionEvidence("/examples/unknown.dll", "pe", name);
-    return createEvidence(undefined, source.provider, {
+    return createEvidence(unknownTarget("not-observed"), source.provider, {
       operation: source.operation,
       parameters: source.parameters,
       result: source.normalized_result,
@@ -687,7 +774,6 @@ it("retains a decorated module match when another decorated candidate has unknow
         managed_boundaries: managed,
         native_observations: observations,
       });
-      expect(result.ok).toBe(true);
       if (!result.ok) throw result.error;
       const output = managedNativeVerificationResultSchema.parse(
         result.value.evidence.normalized_result,
@@ -714,75 +800,35 @@ it("retains a decorated module match when another decorated candidate has unknow
   }
 });
 
-it("matches versioned ELF SONAME variations without dropping their version", () => {
-  const result = verifyManagedNativeVerificationSource(
-    readFixtureSource({
-      ...inputWithImportScope("nativedep.so.6"),
-      native_observations: [
-        nativeFunctionEvidence("/examples/libnativedep.so.6", "elf"),
-      ],
-    }),
-  );
-  expect(result.pinvoke_imports[0]).toMatchObject({
-    status: "verified",
-    matched_native: { module_path: "/examples/libnativedep.so.6" },
-  });
-
-  const relativePath = verifyManagedNativeVerificationSource(
-    readFixtureSource({
-      ...inputWithImportScope("relative/nativedep.so.6"),
-      native_observations: [
-        nativeFunctionEvidence("/examples/relative/nativedep.so.6", "elf"),
-      ],
-    }),
-  );
-  expect(relativePath.pinvoke_imports[0]).toMatchObject({ status: "verified" });
-
-  const basenameOnly = verifyManagedNativeVerificationSource(
-    readFixtureSource({
-      ...inputWithImportScope("relative/nativedep.so.6"),
-      native_observations: [
-        nativeFunctionEvidence("/examples/other/nativedep.so.6", "elf"),
-      ],
-    }),
-  );
-  expect(basenameOnly.pinvoke_imports[0]).toMatchObject({
-    status: "unresolved",
-    basis: "module-identity-unknown",
-  });
-});
-
-it("keeps POSIX backslashes literal in absolute module paths", () => {
-  const path = "/examples/native\\helper.so";
-  const exact = verifyManagedNativeVerificationSource(
-    readFixtureSource({
-      ...inputWithImportScope(path),
-      native_observations: [nativeFunctionEvidence(path, "elf")],
-    }),
-  );
-  expect(exact.pinvoke_imports[0]).toMatchObject({ status: "verified" });
-
-  const slashEquivalent = verifyManagedNativeVerificationSource(
-    readFixtureSource({
-      ...inputWithImportScope(path),
-      native_observations: [
-        nativeFunctionEvidence("/examples/native/helper.so", "elf"),
-      ],
-    }),
-  );
-  expect(slashEquivalent.pinvoke_imports[0]).toMatchObject({
-    status: "contradicted",
-    basis: "module-mismatch",
-  });
-});
-
 it.each([
-  { scope: "/examples/nativehelper.so", path: "/", format: "elf" as const },
-  { scope: "nativehelper.dll", path: "C:\\", format: "pe" as const },
+  {
+    scope: "/examples/nativehelper.so",
+    path: "/",
+    format: "elf" as const,
+    displayName: "artifact",
+  },
+  {
+    scope: "nativehelper.dll",
+    path: "C:\\",
+    format: "pe" as const,
+    displayName: "artifact",
+  },
+  {
+    scope: "nativehelper.dll",
+    path: "C:\\",
+    format: "pe" as const,
+    displayName: "nativehelper.dll",
+  },
 ])(
-  "retains unknown identity for an empty module filename ($format)",
-  ({ scope, path, format }) => {
-    const unknown = nativeFunctionEvidence(path, format);
+  "retains unknown identity for an empty module filename ($format, display $displayName)",
+  ({ scope, path, format, displayName }) => {
+    const unknown = nativeFunctionEvidence(
+      path,
+      format,
+      undefined,
+      undefined,
+      displayName,
+    );
     const mismatch = nativeFunctionEvidence(
       "/examples/unrelated",
       format,
@@ -794,12 +840,7 @@ it.each([
       [mismatch, unknown],
       [unknown, mismatch],
     ]) {
-      const result = verifyManagedNativeVerificationSource(
-        readFixtureSource({
-          ...inputWithImportScope(scope),
-          native_observations: observations,
-        }),
-      );
+      const result = verifyScope(scope, ...observations);
       expect(result.pinvoke_imports[0]).toMatchObject({
         status: "unresolved",
         basis: "module-identity-unknown",
@@ -808,55 +849,6 @@ it.each([
     }
   },
 );
-
-it("retains a trailing POSIX backslash as module identity", () => {
-  const result = verifyManagedNativeVerificationSource(
-    readFixtureSource({
-      ...inputWithImportScope("nativehelper\\"),
-      native_observations: [
-        nativeFunctionEvidence("/examples/nativehelper\\", "elf"),
-      ],
-    }),
-  );
-  expect(result.pinvoke_imports[0]).toMatchObject({ status: "verified" });
-});
-
-it("applies Unix suffix variations even when the name already has the suffix", () => {
-  const result = verifyManagedNativeVerificationSource(
-    readFixtureSource({
-      ...inputWithImportScope("nativehelper.dylib"),
-      native_observations: [
-        nativeFunctionEvidence("/examples/nativehelper.dylib.dylib", "mach-o"),
-      ],
-    }),
-  );
-  expect(result.pinvoke_imports[0]).toMatchObject({ status: "verified" });
-});
-
-it("does not append the Windows DLL suffix after a trailing period", () => {
-  const exact = verifyManagedNativeVerificationSource(
-    readFixtureSource({
-      ...inputWithImportScope("nativehelper."),
-      native_observations: [
-        nativeFunctionEvidence("/examples/nativehelper.", "pe"),
-      ],
-    }),
-  );
-  expect(exact.pinvoke_imports[0]).toMatchObject({ status: "verified" });
-
-  const appended = verifyManagedNativeVerificationSource(
-    readFixtureSource({
-      ...inputWithImportScope("nativehelper."),
-      native_observations: [
-        nativeFunctionEvidence("/examples/nativehelper.dll", "pe"),
-      ],
-    }),
-  );
-  expect(appended.pinvoke_imports[0]).toMatchObject({
-    status: "contradicted",
-    basis: "module-mismatch",
-  });
-});
 
 it("treats supported native Evidence with no symbols as unresolved", () => {
   const result = verifyManagedNativeVerificationSource(
@@ -913,50 +905,117 @@ it("retains every observed native candidate", () => {
   expect(result.pinvoke_imports[0]?.candidates).toHaveLength(2);
 });
 
+it("reports coverage unknown when the managed boundary inspection is unavailable", () => {
+  const withManagedCoverage = (
+    state: "partial" | "unavailable",
+    nativeObservations: ReturnType<typeof nativeEvidenceWithExports>[],
+  ) => {
+    const input = exampleInput();
+    const managed = input.managed_boundaries;
+    const normalized = managedNativeBoundaryInspectionSchema.parse(
+      managed.normalized_result,
+    );
+    return verifyManagedNativeVerificationSource(
+      readFixtureSource({
+        ...input,
+        managed_boundaries: createEvidence(
+          unknownTarget("not-observed"),
+          managed.provider,
+          {
+            operation: managed.operation,
+            parameters: managed.parameters,
+            result: {
+              ...normalized,
+              ...(state === "unavailable"
+                ? { module_refs: [], pinvoke_imports: [] }
+                : {}),
+              coverage: { ...normalized.coverage, state },
+            },
+            rawResult: null,
+          },
+        ),
+        native_observations: nativeObservations,
+      }),
+    );
+  };
+  const exhaustive = nativeEvidenceWithExports(["open_native"]);
+  const macho = inspectMachoSchema.parse(exhaustive.normalized_result);
+  const partialExports = createEvidence(
+    fileSubjectTarget(exhaustive.subject),
+    exhaustive.provider,
+    {
+      operation: exhaustive.operation,
+      parameters: exhaustive.parameters,
+      result: { ...macho, exports: { ...macho.exports, exhaustive: false } },
+      rawResult: null,
+    },
+  );
+
+  for (const native of [exhaustive, partialExports])
+    expect(withManagedCoverage("unavailable", [native]).coverage).toEqual({
+      status: "unknown",
+    });
+  expect(withManagedCoverage("partial", [exhaustive]).coverage).toEqual({
+    status: "partial",
+  });
+});
+
 describe("managed/native verification result algebra", () => {
   it("rejects states without their required native match", () => {
     const result = verifyManagedNativeVerificationSource(
       readFixtureSource(exampleInput()),
     );
     const verification = result.pinvoke_imports[0];
-    expect(verification).toBeDefined();
-    if (verification === undefined) return;
+    if (verification === undefined)
+      throw new Error("Expected a P/Invoke verification");
 
     expect(
-      managedNativeVerificationResultSchema.safeParse({
-        ...result,
-        pinvoke_imports: [
-          {
-            ...verification,
-            matched_native: null,
-            candidates: [],
-          },
-        ],
+      pinvokeVerificationSchema.safeParse({
+        ...verification,
+        matched_native: null,
+        candidates: [],
+      }).success,
+    ).toBe(false);
+    const unresolved = {
+      ...verification,
+      status: "unresolved",
+      basis: "no-native-candidate",
+      confidence: "unknown",
+      matched_native: null,
+      candidates: [],
+    };
+    expect(pinvokeVerificationSchema.safeParse(unresolved).success).toBe(true);
+    expect(
+      pinvokeVerificationSchema.safeParse({
+        ...unresolved,
+        matched_native: verification.matched_native,
+      }).success,
+    ).toBe(false);
+    expect(
+      pinvokeVerificationSchema.safeParse({
+        ...unresolved,
+        candidates: verification.candidates,
       }).success,
     ).toBe(false);
     expect(
       managedNativeVerificationResultSchema.safeParse({
         ...result,
-        pinvoke_imports: [
-          {
-            ...verification,
-            status: "unresolved",
-            basis: "no-native-candidate",
-            confidence: "unknown",
-          },
-        ],
+        pinvoke_imports: [unresolved],
       }).success,
     ).toBe(false);
-    expect(
-      managedNativeVerificationResultSchema.safeParse({
-        ...result,
-        coverage: {
-          status: "complete-within-inputs",
-          omitted_native_observations: 0,
-          omitted_candidates: 1,
-        },
-      }).success,
-    ).toBe(false);
+    const extraCoverage = managedNativeVerificationResultSchema.safeParse({
+      ...result,
+      coverage: { ...result.coverage, unsupported_detail: true },
+    });
+    if (extraCoverage.success)
+      throw new Error("Expected an unknown coverage field to be rejected");
+    expect(extraCoverage.error.issues).toEqual([
+      expect.objectContaining({
+        code: "unrecognized_keys",
+        keys: ["unsupported_detail"],
+        path: ["coverage"],
+      }),
+    ]);
   });
 });
 
@@ -985,19 +1044,23 @@ it("does not treat a raw Mach-O ABI name as an exact underscored C identifier", 
   const result = verifyManagedNativeVerificationSource(
     readFixtureSource({
       ...input,
-      managed_boundaries: createEvidence(undefined, managed.provider, {
-        operation: managed.operation,
-        parameters: managed.parameters,
-        result: {
-          ...normalized,
-          pinvoke_imports: imports.map((item) => ({
-            ...item,
-            import_name: "_open_native",
-            no_mangle: true,
-          })),
+      managed_boundaries: createEvidence(
+        unknownTarget("not-observed"),
+        managed.provider,
+        {
+          operation: managed.operation,
+          parameters: managed.parameters,
+          result: {
+            ...normalized,
+            pinvoke_imports: imports.map((item) => ({
+              ...item,
+              import_name: "_open_native",
+              no_mangle: true,
+            })),
+          },
+          rawResult: null,
         },
-        rawResult: null,
-      }),
+      ),
       native_observations: [nativeEvidenceWithExports(["_open_native"])],
     }),
   );

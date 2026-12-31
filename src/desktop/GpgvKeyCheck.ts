@@ -1,8 +1,10 @@
-import { createHash } from "node:crypto";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
-import { ArtifactResourceScope } from "../artifacts/ArtifactResourceScope.js";
+import {
+  ArtifactResourceScope,
+  assertArtifactReadActive,
+} from "../resources/index.js";
 import {
   dearmorPublicKeys,
   isArmoredKey,
@@ -13,20 +15,26 @@ import { verifyingKey } from "../domain/desktop/openPgpKeys.js";
 import { PrivateRuntimeRoot } from "../process/PrivateRuntimeRoot.js";
 import { readHostFile } from "./HostFileRead.js";
 import type { QueryRunner } from "./HostQuery.js";
+import { sha256Hex } from "../kernel/sha256Hex.js";
 
 const FILE_MAX_BYTES = 1024 * 1024;
 
-/** A candidate key file that verified a release, and the bytes of it to retain. */
+const released = (release: readonly string[]): string =>
+  release[0] ?? "its release file";
+
 export interface VerifiedKey {
   readonly path: string;
   readonly bytes: Buffer;
   readonly sha256: string;
   readonly format: "armored" | "binary";
-  /** The verifying primary key's fingerprint. */
   readonly fingerprint: string;
 }
 
-/** Runs gpgv on one candidate keyring at a time, written into a private folder it owns. */
+export interface HeldKey {
+  readonly path: string;
+  readonly bytes: Buffer;
+}
+
 class GpgvKeyCheck {
   #root: PrivateRuntimeRoot | undefined;
   #keyrings = 0;
@@ -37,7 +45,6 @@ class GpgvKeyCheck {
     private readonly signal: AbortSignal | undefined,
   ) {}
 
-  /** The private folder, once a keyring was written into it. */
   get root(): PrivateRuntimeRoot | undefined {
     return this.#root;
   }
@@ -50,40 +57,58 @@ class GpgvKeyCheck {
     return read;
   }
 
-  /** The first candidate key that verifies the release, or why none did. */
   async firstVerifying(
     candidates: readonly string[],
     release: readonly string[],
   ): Promise<VerifiedKey | { readonly reason: string }> {
-    const released = release[0] ?? "its release file";
     const unreadable: string[] = [];
     for (const path of candidates) {
       const bytes = await this.#read(path);
       if (bytes === "unreadable") unreadable.push(path);
       if (typeof bytes === "string") continue;
-      const signature = await this.#verify(bytes, release);
-      if (signature === "missing")
-        return {
-          reason:
-            "gpgv is not installed, so no key could be checked against the repository's signature",
-        };
-      if (signature === undefined) continue;
-      const kept = verifyingKey(bytes, signature.primary);
-      if (!kept.ok)
-        return { reason: `${path} verifies ${released}, but ${kept.error}` };
-      return {
-        path,
-        ...kept.value,
-        sha256: createHash("sha256").update(kept.value.bytes).digest("hex"),
-        fingerprint: signature.primary,
-      };
+      const verified = await this.#verifying({ path, bytes }, release);
+      if (verified !== undefined) return verified;
     }
     return {
-      reason: `no candidate key (${candidates.join(", ")}) verifies ${released}${unreadable.length === 0 ? "" : `; unreadable: ${unreadable.join(", ")}`}`,
+      reason: `no candidate key (${candidates.join(", ")}) verifies ${released(release)}${unreadable.length === 0 ? "" : `; unreadable: ${unreadable.join(", ")}`}`,
     };
   }
 
-  /** The good signature gpgv reports with the key, whatever its exit status; `missing` without gpgv. */
+  async heldVerifying(
+    key: HeldKey,
+    release: readonly string[],
+  ): Promise<VerifiedKey | { readonly reason: string }> {
+    return (
+      (await this.#verifying(key, release)) ?? {
+        reason: `the key the Signed-By field of ${key.path} holds does not verify ${released(release)}`,
+      }
+    );
+  }
+
+  async #verifying(
+    key: { readonly path: string; readonly bytes: Buffer },
+    release: readonly string[],
+  ): Promise<VerifiedKey | { readonly reason: string } | undefined> {
+    const signature = await this.#verify(key.bytes, release);
+    if (signature === "missing")
+      return {
+        reason:
+          "gpgv is not installed, so no key could be checked against the repository's signature",
+      };
+    if (signature === undefined) return undefined;
+    const kept = verifyingKey(key.bytes, signature.primary);
+    if (!kept.ok)
+      return {
+        reason: `${key.path} verifies ${released(release)}, but ${kept.error}`,
+      };
+    return {
+      path: key.path,
+      ...kept.value,
+      sha256: sha256Hex(kept.value.bytes),
+      fingerprint: signature.primary,
+    };
+  }
+
   async #verify(
     key: Buffer,
     release: readonly string[],
@@ -114,11 +139,12 @@ class GpgvKeyCheck {
   }
 }
 
-/** Use a gpgv key check, then remove its private folder; a failed removal keeps the folder's owner in the thrown cleanup failure. */
 export const withGpgvKeyCheck = async <Value>(
   runQuery: QueryRunner,
   signal: AbortSignal | undefined,
-  use: (check: Pick<GpgvKeyCheck, "firstVerifying">) => Promise<Value>,
+  use: (
+    check: Pick<GpgvKeyCheck, "firstVerifying" | "heldVerifying">,
+  ) => Promise<Value>,
 ): Promise<Value> => {
   const check = new GpgvKeyCheck(runQuery, signal);
   let outcome:
@@ -141,5 +167,6 @@ export const withGpgvKeyCheck = async <Value>(
       throw resources.cleanupFailure(outcome, [removed]);
   }
   if (outcome.kind === "failed") throw outcome.cause;
+  assertArtifactReadActive(signal);
   return outcome.value;
 };

@@ -1,17 +1,43 @@
-import { createHash } from "node:crypto";
+import { closedAfterTest } from "../../../tests/support/closedAfterTest.js";
+import { sha256 as digest } from "../../../tests/support/sha256.js";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { describe, expect, it } from "vitest";
 
 import { createTestTempDirectory } from "../../../tests/fixtures/temporaryDirectory.js";
-import type { DesktopApplicationInventory } from "../../domain/desktop/desktopCapture.js";
+import { exportInstall } from "../../domain/desktop/appExportInstall.js";
+import type {
+  AptRepository,
+  DesktopApplicationInventory,
+} from "../../domain/desktop/desktopCapture.js";
 import { DesktopContentStore } from "../../desktop/DesktopContentStore.js";
 import { capture } from "./desktopCapture.fixture.js";
 import { retainSigningKeys } from "./DesktopSigningKeys.js";
 
 const KEY = Buffer.from("typora public keyring\n");
-const SHA256 = createHash("sha256").update(KEY).digest("hex");
+const SHA256 = digest(KEY);
+
+const signed = (
+  host: string,
+  bytes: Buffer,
+  supplies: readonly string[] = [],
+): AptRepository => ({
+  source: `https://${host}/linux ./ Packages`,
+  sources_file: `/etc/apt/sources.list.d/${host}.list`,
+  uri: `https://${host}/linux`,
+  suite: "./",
+  components: [],
+  architectures: [],
+  release: "stable",
+  signing_key: {
+    path: `/etc/apt/trusted.gpg.d/${host}.gpg`,
+    sha256: digest(bytes),
+    format: "binary",
+    fingerprint: digest(bytes).slice(0, 40).toUpperCase(),
+  },
+  supplies: [...supplies],
+});
 
 const withKey = (): DesktopApplicationInventory => {
   const { application } = capture();
@@ -19,37 +45,23 @@ const withKey = (): DesktopApplicationInventory => {
     ...application,
     package: {
       ...application.package,
-      apt_repositories: [
-        {
-          source: "https://downloads.typora.io/linux ./ Packages",
-          sources_file: "/etc/apt/sources.list.d/typora.list",
-          uri: "https://downloads.typora.io/linux",
-          suite: "./",
-          components: [],
-          architectures: [],
-          release: "stable",
-          signing_key: {
-            path: "/etc/apt/trusted.gpg.d/typora.gpg",
-            sha256: SHA256,
-            format: "binary",
-            fingerprint: "4AC441BE68B4ADAB7439FBF9BA300B7755AFCFAE",
-          },
-        },
-      ],
+      apt_repositories: [signed("typora", KEY)],
     },
   };
 };
 
 const store = async (maxBytes: number, maxFileBytes = 1024) => {
   const folder = await createTestTempDirectory("desktop-keys-");
-  const content = new DesktopContentStore(folder, maxFileBytes, maxBytes);
+  const content = closedAfterTest(
+    new DesktopContentStore(folder, maxFileBytes, maxBytes),
+  );
   await content.prepare();
   return { folder, content };
 };
 
 describe("retainSigningKeys", () => {
   it("stores a verified key in the capture's content and keeps the repository as recorded", async () => {
-    const { folder, content } = await store(1024);
+    const { folder, content } = await store(KEY.length, KEY.length);
     const inventory = withKey();
 
     const retained = await retainSigningKeys(
@@ -58,7 +70,7 @@ describe("retainSigningKeys", () => {
       content,
     );
 
-    expect(retained).toBe(inventory);
+    expect(retained).toEqual(withKey());
     expect(await readFile(join(folder, "content", SHA256), "utf8")).toBe(
       KEY.toString(),
     );
@@ -97,4 +109,56 @@ describe("retainSigningKeys", () => {
       expect(content.omissions).toEqual([]);
     },
   );
+});
+
+describe("retainSigningKeys before an export", () => {
+  it("leaves out the program's package when only the repository whose key was dropped supplied it", async () => {
+    const large = Buffer.alloc(64, 1);
+    const small = Buffer.alloc(16, 2);
+    const { application } = capture();
+    const inventory: DesktopApplicationInventory = {
+      ...application,
+      package: {
+        kind: "deb",
+        name: "typora",
+        executable_package: "typora-bin",
+        version: "1.14.9-1",
+        architecture: "arm64",
+        sources: ["https://a.example/linux ./ Packages"],
+        source_origins: ["typora.io"],
+        package_lists_present: true,
+        apt_repositories: [
+          signed("a.example", large, ["typora-bin"]),
+          signed("b.example", small, []),
+        ],
+        library_packages: [],
+      },
+    };
+    const { folder, content } = await store(1024, 32);
+
+    const retained = await retainSigningKeys(
+      inventory,
+      new Map([
+        [digest(large), large],
+        [digest(small), small],
+      ]),
+      content,
+    );
+
+    expect(retained.package.apt_repositories?.[0]).toMatchObject({
+      signing_key: null,
+      supplies: ["typora-bin"],
+    });
+    expect(
+      (await readFile(join(folder, "content", digest(small)))).equals(small),
+    ).toBe(true);
+    expect(exportInstall(retained.package, "typora", "arm64")).toMatchObject({
+      ok: false,
+      error: {
+        reason: expect.stringContaining(
+          "typora-bin, which the computer cannot install: only apt repositories the export leaves out offer it",
+        ),
+      },
+    });
+  });
 });
